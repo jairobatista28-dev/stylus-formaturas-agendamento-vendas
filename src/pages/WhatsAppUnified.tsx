@@ -19,7 +19,7 @@ import {
   Clock,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import { sendMsg, sendMedia, deleteMsg } from '../lib/uazapi';
+import { sendMsg, sendMedia, deleteMsg, fetchNumero2, fetchTelefonesNumero2, normalizarTelefone } from '../lib/uazapi';
 import { useToast } from '../hooks/useToast';
 import { ToastContainer } from '../components/Toast';
 import { WhatsAppConnection } from '../components/WhatsAppConnection';
@@ -170,6 +170,31 @@ const lastMessageIdRef = useRef<string | null>(null);
   useEffect(() => {
     selectedContactRef.current = selectedContact;
   }, [selectedContact]);
+
+  // Dois numeros de WhatsApp: quais conversas estao no Numero 2 (etiqueta Nº 1 / Nº 2)
+  const [numero2Ativo, setNumero2Ativo] = useState(false);
+  const [telefonesNumero2, setTelefonesNumero2] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    let ativo = true;
+    const carregar = async () => {
+      const n2 = await fetchNumero2();
+      if (!ativo) return;
+      const ligado = !!(n2 && n2.ativo && n2.apiToken);
+      setNumero2Ativo(ligado);
+      if (ligado) {
+        const tels = await fetchTelefonesNumero2();
+        if (ativo) setTelefonesNumero2(tels);
+      }
+    };
+    carregar();
+    const intervalo = setInterval(carregar, 60000);
+    return () => {
+      ativo = false;
+      clearInterval(intervalo);
+    };
+  }, []);
+  const numeroDaConversa = (phone?: string | null): 1 | 2 =>
+    telefonesNumero2.has(normalizarTelefone(String(phone || ''))) ? 2 : 1;
 
   useEffect(() => {
     fetchContacts();
@@ -808,7 +833,7 @@ fetchMessages(selectedContact.id);
     if (podeApagarParaTodos) {
       if (!confirm('Apagar esta mensagem PARA TODOS? Ela some do sistema, do WhatsApp conectado e do cliente.')) return;
       try {
-        await deleteMsg(info!.wa_message_id as string);
+        await deleteMsg(info!.wa_message_id as string, selectedContact?.phone);
       } catch (err) {
         const motivo = err instanceof Error ? err.message : 'erro desconhecido';
         if (!confirm(`Nao foi possivel apagar no WhatsApp (${motivo}). O WhatsApp so permite apagar para todos por cerca de 2 dias.\n\nApagar so do sistema?`)) return;
@@ -1241,6 +1266,17 @@ const formatTime = (dateStr: string) => {
                               {contact.name || 'Sem nome'}
                             </span>
                             <div className="flex items-center gap-2">
+                              {numero2Ativo && (
+                                <span
+                                  className="flex-shrink-0 px-1.5 rounded text-[10px] font-semibold"
+                                  title={`Conversa pelo WhatsApp Numero ${numeroDaConversa(contact.phone)}`}
+                                  style={numeroDaConversa(contact.phone) === 2
+                                    ? { color: '#25D366', backgroundColor: 'rgba(37, 211, 102, 0.15)' }
+                                    : { color: 'var(--text-muted)', backgroundColor: 'rgba(100, 116, 139, 0.15)' }}
+                                >
+                                  Nº {numeroDaConversa(contact.phone)}
+                                </span>
+                              )}
                               {hasUnread && (
                                 <span
                                   className="flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[10px] font-semibold"
@@ -1369,6 +1405,11 @@ const formatTime = (dateStr: string) => {
                       </h3>
                         <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
                         <span>{formatPhoneDisplay(selectedContact.phone)}</span>
+                        {numero2Ativo && (
+                          <span style={{ color: numeroDaConversa(selectedContact.phone) === 2 ? '#25D366' : undefined }}>
+                            {' '}· pelo WhatsApp Nº {numeroDaConversa(selectedContact.phone)}
+                          </span>
+                        )}
                       </div>
                       {(selectedContact.contract_number || selectedContact.course) && (
                         <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>

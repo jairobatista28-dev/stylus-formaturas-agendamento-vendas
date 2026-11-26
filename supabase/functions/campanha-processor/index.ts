@@ -1,6 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { GoogleGenerativeAI } from 'https://esm.sh/@google/generative-ai@0.21.0';
+import { credenciaisDoTelefone } from '../_shared/whatsapp-numeros.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -873,8 +874,10 @@ function calcularJitter(segundosBase: number): number {
  * Envia indicador de digitando via Uazapi
  */
 async function enviarTypingIndicator(telefone: string, textoLen: number): Promise<void> {
-  const uazapiUrl = Deno.env.get('UAZAPI_BASE_URL');
-  const uazapiToken = Deno.env.get('UAZAPI_TOKEN');
+  // Numero (1 ou 2) em que o contato esta conversando
+  const cred = await credenciaisDoTelefone(telefone);
+  const uazapiUrl = cred?.url;
+  const uazapiToken = cred?.token;
   const uazapiInstance = Deno.env.get('UAZAPI_INSTANCE');
 
   if (!uazapiUrl || !uazapiToken) return;
@@ -903,9 +906,10 @@ async function enviarTypingIndicator(telefone: string, textoLen: number): Promis
  * Envia mensagem via Uazapi
  */
 async function enviarMensagemUazapi(telefone: string, texto: string): Promise<boolean> {
-  const uazapiUrl = Deno.env.get('UAZAPI_BASE_URL');
-  const uazapiToken = Deno.env.get('UAZAPI_TOKEN');
-  const uazapiInstance = Deno.env.get('UAZAPI_INSTANCE');
+  // Responde sempre pelo numero (1 ou 2) em que o contato esta conversando
+  const cred = await credenciaisDoTelefone(telefone);
+  const uazapiUrl = cred?.url;
+  const uazapiToken = cred?.token;
 
   if (!uazapiUrl || !uazapiToken || !texto) return false;
 
@@ -950,8 +954,9 @@ async function enviarMidiaUazapi(
   legenda?: string,
   docName?: string
 ): Promise<boolean> {
-  const uazapiUrl = Deno.env.get('UAZAPI_BASE_URL');
-  const uazapiToken = Deno.env.get('UAZAPI_TOKEN');
+  const cred = await credenciaisDoTelefone(telefone);
+  const uazapiUrl = cred?.url;
+  const uazapiToken = cred?.token;
 
   if (!uazapiUrl || !uazapiToken || !file) return false;
 

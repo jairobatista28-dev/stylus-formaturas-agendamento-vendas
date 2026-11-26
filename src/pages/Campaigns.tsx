@@ -35,6 +35,7 @@ import { supabase } from '../lib/supabase';
 import * as XLSX from 'xlsx';
 import { CampaignReportModal } from '../components/CampaignReportModal';
 import { EnvioSeguroPanel } from '../components/EnvioSeguroPanel';
+import { fetchNumero2 } from '../lib/uazapi';
 import { MENSAGEM_ULTIMA_OPORTUNIDADE, PROMPT_ULTIMA_OPORTUNIDADE } from '../lib/modelos-ultima-oportunidade';
 import { MENSAGEM_BLACK_FRIDAY, PROMPT_BLACK_FRIDAY } from '../lib/modelos-black-friday';
 
@@ -141,6 +142,10 @@ export function Campaigns() {
   // Tipo de atendimento
   const [tipoAtendimento, setTipoAtendimento] = useState<TipoAtendimento>('visita_externa');
 
+  // Numero de WhatsApp usado no primeiro contato
+  const [numeroEnvio, setNumeroEnvio] = useState<'1' | '2' | 'alternar'>('1');
+  const [numero2, setNumero2] = useState<{ ativo: boolean; apelido: string }>({ ativo: false, apelido: 'Numero 2' });
+
   // Opcoes de agendamento
   const [opcoesAgendamento, setOpcoesAgendamento] = useState<
     OpcaoAgendamento[]
@@ -160,6 +165,9 @@ export function Campaigns() {
 
   useEffect(() => {
     loadCampanhas();
+    fetchNumero2().then((n2) => {
+      if (n2) setNumero2({ ativo: n2.ativo && !!n2.apiToken, apelido: n2.apelido || 'Numero 2' });
+    });
   }, []);
 
   useEffect(() => {
@@ -734,6 +742,7 @@ export function Campaigns() {
         ...(tipoAtendimento === 'venda_ultima' ? { modalidade_venda: 'ultima_oportunidade' } : {}),
         ...(tipoAtendimento === 'venda_black_friday' ? { modalidade_venda: 'black_friday' } : {}),
         opcoes_agendamento: !ehVenda && opcoesJson.length > 0 ? opcoesJson : undefined,
+        numero_envio: numero2.ativo ? numeroEnvio : '1',
       } as any,
       uploadedContacts
     );
@@ -756,6 +765,7 @@ export function Campaigns() {
   const resetForm = () => {
     setFormData({ nome: '', descricao: '', mensagem_inicial: '', prompt_ia: '' });
     setTipoAtendimento('visita_externa');
+    setNumeroEnvio('1');
     setOpcoesAgendamento([]);
     setUploadedFile(null);
     setUploadedContacts([]);
@@ -839,6 +849,14 @@ export function Campaigns() {
                       >
                         <Sparkles size={12} />
                         Última oportunidade
+                      </span>
+                    )}
+                    {((campanha as any).numero_envio === '2' || (campanha as any).numero_envio === 'alternar') && (
+                      <span
+                        className="px-2 py-1 rounded text-xs font-medium"
+                        style={{ color: '#25D366', backgroundColor: 'rgba(37, 211, 102, 0.12)' }}
+                      >
+                        {(campanha as any).numero_envio === '2' ? `WhatsApp: ${numero2.apelido || 'Numero 2'}` : 'WhatsApp: Nº 1 + Nº 2'}
                       </span>
                     )}
                     {campanha.modalidade_venda === 'black_friday' && (
@@ -1003,6 +1021,51 @@ export function Campaigns() {
                       Dica: use {`{datas_disponiveis}`} no texto para inserir automaticamente as datas cadastradas no campo "Datas e Horarios Disponiveis".
                     </p>
                   </div>
+                </div>
+
+                {/* Numero de WhatsApp do envio */}
+                <div className="space-y-3">
+                  <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Numero de envio (WhatsApp)
+                  </h3>
+                  <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    Por qual numero sai o primeiro contato. Depois, cada formando conversa sempre pelo mesmo
+                    numero (IA, follow-up, resgate, fotos e atendimento manual).
+                    {!numero2.ativo && ' Para usar o Numero 2, cadastre e ative em Configuracoes.'}
+                  </p>
+                  <div className="flex items-center gap-4 flex-wrap">
+                    {([
+                      { v: '1', label: 'Numero 1' },
+                      { v: '2', label: numero2.apelido || 'Numero 2' },
+                      { v: 'alternar', label: 'Alternar entre os dois' },
+                    ] as const).map((op) => {
+                      const desabilitado = op.v !== '1' && !numero2.ativo;
+                      return (
+                        <label
+                          key={op.v}
+                          className="flex items-center gap-2"
+                          style={{ cursor: desabilitado ? 'not-allowed' : 'pointer', opacity: desabilitado ? 0.45 : 1 }}
+                        >
+                          <input
+                            type="radio"
+                            name="numeroEnvio"
+                            value={op.v}
+                            checked={numeroEnvio === op.v}
+                            disabled={desabilitado}
+                            onChange={() => setNumeroEnvio(op.v)}
+                            className="w-4 h-4"
+                          />
+                          <span className="text-sm" style={{ color: 'var(--text-secondary)' }}>{op.label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  {numeroEnvio === 'alternar' && (
+                    <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                      Formandos novos sao divididos entre os dois numeros; quem ja conversou mantem o numero de antes.
+                      Se um numero atingir o limite diario do envio seguro, o outro continua enviando.
+                    </p>
+                  )}
                 </div>
 
                 {/* Tipo de Atendimento (padrao usado ao adicionar uma nova data -

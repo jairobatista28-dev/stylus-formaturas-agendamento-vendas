@@ -121,12 +121,113 @@ export async function saveSettingsToStorage(settings: WhatsAppSettings): Promise
   console.log('[Uazapi] Settings saved to Supabase and caches updated');
 }
 
-export async function sendMsg(phone: string, text: string): Promise<string> {
-  // Garante que temos as credenciais (busca fresco se cache vazio)
-  let settings = getSettings();
-  if (!settings.apiUrl || !settings.apiToken) {
-    settings = await fetchSettingsFromSupabase();
+// ============================================================================
+// DOIS NUMEROS DE WHATSAPP
+// Numero 1 = credenciais acima (whatsapp_settings), como sempre.
+// Numero 2 = tabela whatsapp_numeros. Cada contato conversa sempre pelo mesmo
+// numero (tabela whatsapp_numero_contato, gravada pelas Edge Functions).
+// ============================================================================
+
+export type NumeroWhatsApp = 1 | 2;
+
+export interface Numero2Settings {
+  apelido: string;
+  apiUrl: string;
+  apiToken: string;
+  ativo: boolean;
+}
+
+/** Mesma normalizacao das Edge Functions (55 + DDD + 9 + numero) */
+export function normalizarTelefone(phone: string): string {
+  if (!phone) return '';
+  let digits = String(phone).replace(/\D/g, '');
+  if (digits.startsWith('55') && digits.length > 11) digits = digits.slice(2);
+  if (digits.length === 10) digits = digits.slice(0, 2) + '9' + digits.slice(2);
+  return digits ? '55' + digits : '';
+}
+
+export async function fetchNumero2(): Promise<Numero2Settings | null> {
+  const { data, error } = await supabase
+    .from('whatsapp_numeros')
+    .select('apelido, api_url, api_token, ativo')
+    .eq('numero', 2)
+    .maybeSingle();
+  if (error || !data) return null;
+  return {
+    apelido: data.apelido || 'Numero 2',
+    apiUrl: (data.api_url || '').trim(),
+    apiToken: (data.api_token || '').trim(),
+    ativo: data.ativo === true,
+  };
+}
+
+export async function saveNumero2(s: Numero2Settings): Promise<void> {
+  const { error } = await supabase
+    .from('whatsapp_numeros')
+    .upsert({
+      numero: 2,
+      apelido: s.apelido.trim() || 'Numero 2',
+      api_url: s.apiUrl.trim(),
+      api_token: s.apiToken.trim(),
+      ativo: s.ativo,
+      atualizado_em: new Date().toISOString(),
+    }, { onConflict: 'numero' });
+  if (error) throw new Error(`Erro ao salvar o Numero 2: ${error.message}`);
+}
+
+/** Credenciais de um numero. Se o 2 nao estiver cadastrado/ligado, usa o 1. */
+async function credenciaisDoNumero(numero: NumeroWhatsApp): Promise<{ apiUrl: string; apiToken: string; numero: NumeroWhatsApp }> {
+  let n1 = getSettings();
+  if (!n1.apiUrl || !n1.apiToken) n1 = await fetchSettingsFromSupabase();
+
+  if (numero === 2) {
+    const n2 = await fetchNumero2();
+    const url = n2?.apiUrl || n1.apiUrl;
+    if (n2 && n2.ativo && url && n2.apiToken) {
+      return { apiUrl: url.replace(/\/$/, ''), apiToken: n2.apiToken, numero: 2 };
+    }
   }
+
+  if (!n1.apiUrl || !n1.apiToken) {
+    throw new Error('Configure as credenciais do WhatsApp em Configuracoes');
+  }
+  return { apiUrl: n1.apiUrl.replace(/\/$/, ''), apiToken: n1.apiToken, numero: 1 };
+}
+
+/** Numero pelo qual o contato conversa (padrao: 1) */
+export async function numeroDoTelefone(phone: string): Promise<NumeroWhatsApp> {
+  const tel = normalizarTelefone(phone);
+  if (!tel) return 1;
+  const { data, error } = await supabase
+    .from('whatsapp_numero_contato')
+    .select('numero')
+    .eq('telefone', tel)
+    .maybeSingle();
+  if (error || !data) return 1;
+  return data.numero === 2 ? 2 : 1;
+}
+
+/** Telefones (normalizados) que conversam pelo Numero 2 */
+export async function fetchTelefonesNumero2(): Promise<Set<string>> {
+  const telefones = new Set<string>();
+  const PAGINA = 1000;
+  for (let inicio = 0; inicio < 50000; inicio += PAGINA) {
+    const { data, error } = await supabase
+      .from('whatsapp_numero_contato')
+      .select('telefone')
+      .eq('numero', 2)
+      .range(inicio, inicio + PAGINA - 1);
+    if (error || !data) break;
+    data.forEach((r: { telefone: string }) => telefones.add(r.telefone));
+    if (data.length < PAGINA) break;
+  }
+  return telefones;
+}
+
+export async function sendMsg(phone: string, text: string, numero?: NumeroWhatsApp): Promise<string> {
+  // Envia pelo numero em que o contato ja conversa (ou pelo numero informado)
+  const cred = await credenciaisDoNumero(numero ?? await numeroDoTelefone(phone));
+  const settings = { apiUrl: cred.apiUrl, apiToken: cred.apiToken };
 
   if (!settings.apiUrl || !settings.apiToken) {
     throw new Error('Configure as credenciais do WhatsApp em Configuracoes');
@@ -140,7 +241,7 @@ export async function sendMsg(phone: string, text: string): Promise<string> {
 
   const baseUrl = settings.apiUrl.replace(/\/$/, '');
 
-  console.log(`[Uazapi] Enviando mensagem para ${cleanPhone}...`);
+  console.log(`[Uazapi] Enviando mensagem para ${cleanPhone} pelo Numero ${cred.numero}...`);
 
   // uazapiGO endpoint: POST /send/text (sem instancia na URL, token identifica a instancia)
   const res = await fetch(`${baseUrl}/send/text`, {
@@ -177,16 +278,11 @@ export async function sendMedia(
   file: string,
   tipo: 'image' | 'video' | 'document' | 'audio' | 'ptt' = 'image',
   legenda?: string,
-  docName?: string
+  docName?: string,
+  numero?: NumeroWhatsApp
 ): Promise<{ messageId: string; fileUrl: string | null }> {
-  let settings = getSettings();
-  if (!settings.apiUrl || !settings.apiToken) {
-    settings = await fetchSettingsFromSupabase();
-  }
-
-  if (!settings.apiUrl || !settings.apiToken) {
-    throw new Error('Configure as credenciais do WhatsApp em Configuracoes');
-  }
+  const cred = await credenciaisDoNumero(numero ?? await numeroDoTelefone(phone));
+  const settings = { apiUrl: cred.apiUrl, apiToken: cred.apiToken };
 
   let cleanPhone = phone.replace(/\D/g, '');
   if (!cleanPhone.startsWith('55')) {
@@ -225,9 +321,14 @@ export async function sendMedia(
   };
 }
 
-export async function getInstanceStatus(): Promise<{ connected: boolean; status: string }> {
+export async function getInstanceStatus(numero: NumeroWhatsApp = 1): Promise<{ connected: boolean; status: string }> {
   // Sempre busca fresco do Supabase antes de checar status
-  const settings = await fetchSettingsFromSupabase();
+  let settings = await fetchSettingsFromSupabase();
+  if (numero === 2) {
+    const n2 = await fetchNumero2();
+    if (!n2 || !n2.apiToken) return { connected: false, status: 'Numero 2 nao cadastrado' };
+    settings = { ...settings, apiUrl: n2.apiUrl || settings.apiUrl, apiToken: n2.apiToken };
+  }
 
   if (!settings.apiUrl || !settings.apiToken) {
     return { connected: false, status: 'Credenciais nao configuradas' };
@@ -374,14 +475,10 @@ function normalizeChatsResponse(data: any): UazapiChat[] {
  * conectado e do cliente). O WhatsApp so permite isso com mensagens enviadas
  * pelo proprio numero e dentro do prazo dele (cerca de 2 dias).
  */
-export async function deleteMsg(waMessageId: string): Promise<void> {
-  let settings = getSettings();
-  if (!settings.apiUrl || !settings.apiToken) {
-    settings = await fetchSettingsFromSupabase();
-  }
-  if (!settings.apiUrl || !settings.apiToken) {
-    throw new Error('Configure as credenciais do WhatsApp em Configuracoes');
-  }
+export async function deleteMsg(waMessageId: string, phone?: string): Promise<void> {
+  // A mensagem so pode ser apagada pela instancia (numero) que a enviou
+  const cred = await credenciaisDoNumero(phone ? await numeroDoTelefone(phone) : 1);
+  const settings = { apiUrl: cred.apiUrl, apiToken: cred.apiToken };
   const baseUrl = settings.apiUrl.replace(/\/$/, '');
   const res = await fetch(`${baseUrl}/message/delete`, {
     method: 'POST',

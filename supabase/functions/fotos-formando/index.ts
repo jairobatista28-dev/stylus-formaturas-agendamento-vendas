@@ -1,5 +1,6 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { credenciaisDoTelefone } from '../_shared/whatsapp-numeros.ts';
 
 /**
  * FOTO DO FORMANDO (Meus Albuns de Formatura -> WhatsApp)
@@ -658,8 +659,10 @@ async function alertarFalhaFoto(sb: any, nome: string, contrato: string | null, 
 }
 
 async function enviarImagemUazapi(telefone: string, base64: string, legenda: string, viewOnce: boolean): Promise<{ ok: boolean; erro?: string }> {
-  const url = Deno.env.get('UAZAPI_BASE_URL')?.trim();
-  const token = Deno.env.get('UAZAPI_TOKEN')?.trim();
+  // Envia pelo numero (1 ou 2) em que o formando esta conversando
+  const cred = await credenciaisDoTelefone(telefone);
+  const url = cred?.url;
+  const token = cred?.token;
   if (!url || !token) return { ok: false, erro: 'uazapi_nao_configurada' };
   try {
     const res = await fetch(`${url}/send/media`, {
@@ -861,8 +864,9 @@ serve(async (req) => {
         return json({ success: false, motivo: r.motivo || 'fotos_indisponiveis', log: r.log });
       }
 
-      const url = Deno.env.get('UAZAPI_BASE_URL')?.trim();
-      const token = Deno.env.get('UAZAPI_TOKEN')?.trim();
+      const credKit = await credenciaisDoTelefone(r.cc.telefone);
+      const url = credKit?.url;
+      const token = credKit?.token;
       const viewOnce = cfg?.fotos_visualizacao_unica !== false;
       const pn = primeiroNome(r.cc.nome);
       const total = r.fotosKit.length;

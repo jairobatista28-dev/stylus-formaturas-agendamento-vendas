@@ -34,6 +34,8 @@ export interface Campanha {
   contatos: ContatoCampanha[];
   tipo_atendimento?: 'visita_externa' | 'escritorio' | 'venda_material';
   modalidade_venda?: 'padrao' | 'ultima_oportunidade' | 'black_friday';
+  // Numero de WhatsApp do primeiro contato: '1', '2' ou 'alternar'
+  numero_envio?: '1' | '2' | 'alternar';
   // Resumo vindo do banco (lista de campanhas carrega so os numeros, nao os contatos)
   total_contatos?: number;
   erros_envio?: number;
@@ -141,6 +143,8 @@ export async function createCampanha(
         tipo_atendimento: (campanha as any).tipo_atendimento || 'visita_externa',
         // So envia a coluna quando e a campanha nova (campanhas antigas nao dependem dela)
         ...((campanha as any).modalidade_venda ? { modalidade_venda: (campanha as any).modalidade_venda } : {}),
+        // So envia quando nao for o padrao (Numero 1), para nao depender da coluna nova
+        ...((campanha as any).numero_envio && (campanha as any).numero_envio !== '1' ? { numero_envio: (campanha as any).numero_envio } : {}),
         opcoes_agendamento: (campanha as any).opcoes_agendamento || null,
         status: 'rascunho',
       })

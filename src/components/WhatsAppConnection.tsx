@@ -5,7 +5,7 @@ import {
   Settings,
   RefreshCw,
 } from 'lucide-react';
-import { getSettings, getInstanceStatus } from '../lib/uazapi';
+import { getSettings, getInstanceStatus, fetchNumero2 } from '../lib/uazapi';
 import { syncContactsFromUazapi } from '../lib/syncContacts';
 
 export function WhatsAppConnection() {
@@ -14,9 +14,17 @@ export function WhatsAppConnection() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSync, setLastSync] = useState<string | null>(localStorage.getItem('last_contact_sync'));
+  // Numero 2 (so aparece quando estiver cadastrado e ativo)
+  const [numero2, setNumero2] = useState<{ apelido: string; conectado: boolean } | null>(null);
 
   useEffect(() => {
     loadSettingsAndSetStatus();
+    (async () => {
+      const n2 = await fetchNumero2();
+      if (!n2 || !n2.ativo || !n2.apiToken) return;
+      const st = await getInstanceStatus(2);
+      setNumero2({ apelido: n2.apelido || 'Numero 2', conectado: st.connected });
+    })();
   }, []);
 
   const loadSettingsAndSetStatus = async () => {
@@ -97,6 +105,11 @@ export function WhatsAppConnection() {
         <p className="text-xs truncate" style={{ color: 'var(--text-muted)' }}>
           {connectionStatus}
         </p>
+        {numero2 && (
+          <p className="text-xs truncate" style={{ color: numero2.conectado ? 'var(--success)' : 'var(--error)' }}>
+            {numero2.apelido}: {numero2.conectado ? 'conectado' : 'DESCONECTADO'}
+          </p>
+        )}
       </div>
 
       {isConnected && (

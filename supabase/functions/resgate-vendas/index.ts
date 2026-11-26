@@ -1,5 +1,6 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { credenciaisDoTelefone } from '../_shared/whatsapp-numeros.ts';
 
 /**
  * RESGATE AUTOMATICO - VENDA DE MATERIAL FOTOGRAFICO
@@ -231,8 +232,10 @@ function montarMensagemResgate(variante: number, c: Candidato, prazo: Date, fuso
 // ============================================================================
 
 async function enviarTexto(telefone: string, texto: string): Promise<{ ok: boolean; erro?: string }> {
-  const url = Deno.env.get('UAZAPI_BASE_URL')?.trim();
-  const token = Deno.env.get('UAZAPI_TOKEN')?.trim();
+  // Envia pelo numero (1 ou 2) em que o contato esta conversando
+  const cred = await credenciaisDoTelefone(telefone);
+  const url = cred?.url;
+  const token = cred?.token;
   const instancia = Deno.env.get('UAZAPI_INSTANCE');
   if (!url || !token) return { ok: false, erro: 'uazapi_nao_configurada' };
 

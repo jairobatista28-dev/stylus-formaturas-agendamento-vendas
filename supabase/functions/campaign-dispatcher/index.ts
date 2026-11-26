@@ -1,5 +1,13 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
+import {
+  credenciaisDoNumero,
+  credenciaisDoTelefone,
+  fixarNumeroDoTelefone,
+  numero2Disponivel,
+  numeroSalvoDoTelefone,
+  type NumeroWhatsApp,
+} from "../_shared/whatsapp-numeros.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -61,22 +69,18 @@ function getRandomAntiBlockDelay(): number {
 }
 
 // uazapiGO endpoint: POST /send/text (token header identifies the instance)
-async function enviarMensagem(telefone: string, mensagem: string, sb: any): Promise<{ ok: boolean; erro?: string }> {
+// `numero` informado = primeiro contato (numero escolhido pela campanha).
+// Sem `numero` = continua pelo numero em que o contato ja esta conversando.
+async function enviarMensagem(
+  telefone: string,
+  mensagem: string,
+  _sb: any,
+  numero?: NumeroWhatsApp,
+): Promise<{ ok: boolean; erro?: string; numero?: NumeroWhatsApp }> {
   try {
-    let uazapiUrl = Deno.env.get("UAZAPI_URL") || Deno.env.get("UAZAPI_BASE_URL");
-    let uazapiToken = Deno.env.get("UAZAPI_TOKEN");
-
-    if (!uazapiUrl || !uazapiToken) {
-      const { data: settings } = await sb
-        .from("whatsapp_settings")
-        .select("api_url, api_token")
-        .limit(1)
-        .maybeSingle();
-      if (settings) {
-        uazapiUrl = uazapiUrl || settings.api_url;
-        uazapiToken = uazapiToken || settings.api_token;
-      }
-    }
+    const cred = numero ? await credenciaisDoNumero(numero) : await credenciaisDoTelefone(telefone);
+    const uazapiUrl = cred?.url;
+    const uazapiToken = cred?.token;
     if (!uazapiUrl || !uazapiToken) {
       return { ok: false, erro: "uazapi_nao_configurada" };
     }
@@ -90,9 +94,9 @@ async function enviarMensagem(telefone: string, mensagem: string, sb: any): Prom
       body: JSON.stringify({ number: cleanPhone, text: mensagem }),
     });
     const responseText = await response.text();
-    console.log(`[Uazapi] ${cleanPhone}: status=${response.status} | ${responseText.substring(0, 300)}`);
-    if (!response.ok) return { ok: false, erro: `${response.status}: ${responseText.substring(0, 300)}` };
-    return { ok: true };
+    console.log(`[Uazapi] ${cleanPhone} (numero ${cred!.numero}): status=${response.status} | ${responseText.substring(0, 300)}`);
+    if (!response.ok) return { ok: false, erro: `${response.status}: ${responseText.substring(0, 300)}`, numero: cred!.numero };
+    return { ok: true, numero: cred!.numero };
   } catch (err) {
     return { ok: false, erro: err instanceof Error ? err.message : "erro_rede" };
   }
@@ -119,6 +123,7 @@ interface EnvioConfig {
   falhas_para_pausar: number;
   falhas_seguidas: number;
   pausado: boolean;
+  aquecimento_inicio_n2?: string | null;
 }
 
 function partesNoFuso(fuso: string, d: Date = new Date()) {
@@ -144,9 +149,13 @@ function inicioDoDiaUTC(fuso: string): string {
   return new Date(Date.UTC(p.ano, p.mes - 1, p.dia, 0, 0) - offsetMs).toISOString();
 }
 
-/** Limite de primeiros contatos hoje: comeca baixo e sobe por semana ate o maximo */
-function limiteDeHoje(cfg: EnvioConfig): number {
-  const inicio = new Date(`${cfg.aquecimento_inicio}T00:00:00Z`).getTime();
+/** Limite de primeiros contatos hoje: comeca baixo e sobe por semana ate o maximo.
+ *  Cada numero tem o seu proprio aquecimento (o Numero 2 comeca do zero). */
+function limiteDeHoje(cfg: EnvioConfig, numero: NumeroWhatsApp = 1): number {
+  const dataInicio = numero === 2
+    ? (cfg.aquecimento_inicio_n2 || new Date().toISOString().slice(0, 10))
+    : cfg.aquecimento_inicio;
+  const inicio = new Date(`${dataInicio}T00:00:00Z`).getTime();
   const semanas = Math.max(0, Math.floor((Date.now() - inicio) / (7 * 86400000)));
   return Math.min(cfg.limite_maximo, cfg.limite_inicial + semanas * cfg.incremento_semanal);
 }
@@ -281,6 +290,75 @@ async function prepararUltimaOportunidade(sb: any, contatoId: string, campanhaId
   }
 }
 
+/** Primeiros contatos feitos hoje por um numero (contatos antigos, sem numero, contam no 1) */
+async function enviadosHojePorNumero(sb: any, cfg: EnvioConfig, numero: NumeroWhatsApp): Promise<number> {
+  let q = sb
+    .from("contatos_campanha")
+    .select("id", { count: "exact", head: true })
+    .gte("primeiro_envio_em", inicioDoDiaUTC(cfg.fuso));
+  q = numero === 2 ? q.eq("numero_whatsapp", 2) : q.or("numero_whatsapp.is.null,numero_whatsapp.eq.1");
+  const { count, error } = await q;
+  if (!error) return count || 0;
+  // Sem a coluna nova (migracao nao aplicada): conta como antes, tudo junto
+  const { count: total } = await sb
+    .from("contatos_campanha")
+    .select("id", { count: "exact", head: true })
+    .gte("primeiro_envio_em", inicioDoDiaUTC(cfg.fuso));
+  return total || 0;
+}
+
+/**
+ * Escolhe o numero do primeiro contato conforme a campanha:
+ *  "1" / "2"   -> sempre aquele numero (o 2 so se estiver cadastrado e ligado)
+ *  "alternar"  -> contato que ja conversou mantem o numero dele; contato novo vai
+ *                 para o numero com menos envios hoje. Se um numero bateu o limite
+ *                 diario, usa o outro.
+ * Retorna null quando todos os numeros possiveis ja bateram o limite de hoje.
+ */
+async function escolherNumero(
+  sb: any,
+  cfg: EnvioConfig | null,
+  modo: string,
+  telefone: string,
+): Promise<{ numero: NumeroWhatsApp | null; enviadosHoje?: number; limite?: number }> {
+  const n2ok = await numero2Disponivel();
+  let candidatos: NumeroWhatsApp[];
+
+  if (modo === "2") {
+    candidatos = n2ok ? [2] : [1];
+  } else if (modo === "alternar" && n2ok) {
+    const salvo = await numeroSalvoDoTelefone(telefone);
+    if (salvo) {
+      candidatos = salvo === 2 ? [2, 1] : [1, 2];
+    } else if (cfg) {
+      const [e1, e2] = await Promise.all([enviadosHojePorNumero(sb, cfg, 1), enviadosHojePorNumero(sb, cfg, 2)]);
+      candidatos = e2 < e1 ? [2, 1] : [1, 2];
+    } else {
+      candidatos = Math.random() < 0.5 ? [1, 2] : [2, 1];
+    }
+  } else {
+    candidatos = [1];
+  }
+
+  if (!cfg) return { numero: candidatos[0] };
+
+  let ultimo = { enviadosHoje: 0, limite: 0 };
+  for (const n of candidatos) {
+    const enviadosHoje = await enviadosHojePorNumero(sb, cfg, n);
+    const limite = limiteDeHoje(cfg, n);
+    if (enviadosHoje < limite) return { numero: n, enviadosHoje, limite };
+    ultimo = { enviadosHoje, limite };
+  }
+  return { numero: null, ...ultimo };
+}
+
+/** Marca no contato da campanha e no telefone por qual numero a conversa acontece */
+async function registrarNumeroDoContato(sb: any, contatoId: string, telefone: string, numero: NumeroWhatsApp) {
+  await fixarNumeroDoTelefone(telefone, numero);
+  const { error } = await sb.from("contatos_campanha").update({ numero_whatsapp: numero }).eq("id", contatoId);
+  if (error) console.warn("[Dispatcher] numero_whatsapp nao gravado:", error.message);
+}
+
 async function somarEnviada(sb: any, campanhaId: string) {
   const { data: c } = await sb.from("campanhas").select("total_sent").eq("id", campanhaId).single();
   if (c) await sb.from("campanhas").update({ total_sent: (c.total_sent || 0) + 1 }).eq("id", campanhaId);
@@ -337,6 +415,10 @@ serve(async (req: Request) => {
       return json({ cancelado: true, motivo: `status_${contato.status}` });
     }
 
+    // Numero do primeiro contato (definido abaixo). Fora do primeiro contato,
+    // o envio segue pelo numero em que o formando ja esta conversando.
+    let numeroPrimeiroContato: NumeroWhatsApp | undefined;
+
     if (primeiroContato) {
       // Pediu para nao receber (SAIR)
       const { data: saiu } = await sb.from("optout").select("telefone").eq("telefone", telNorm).maybeSingle();
@@ -350,16 +432,16 @@ serve(async (req: Request) => {
           await devolver();
           return json({ aguardando: true, motivo: "fora_do_horario" });
         }
-        const { count } = await sb
-          .from("contatos_campanha")
-          .select("id", { count: "exact", head: true })
-          .gte("primeiro_envio_em", inicioDoDiaUTC(cfg.fuso));
-        const limite = limiteDeHoje(cfg);
-        if ((count || 0) >= limite) {
-          await devolver();
-          return json({ aguardando: true, motivo: "limite_diario", enviados_hoje: count, limite });
-        }
       }
+      // Escolhe o numero (1, 2 ou alternado) respeitando o limite diario de CADA numero
+      const modoNumero = String((contato as any)?.campanhas?.numero_envio || "1");
+      const escolha = await escolherNumero(sb, cfg, modoNumero, telefone);
+      if (!escolha.numero) {
+        await devolver();
+        return json({ aguardando: true, motivo: "limite_diario", enviados_hoje: escolha.enviadosHoje, limite: escolha.limite });
+      }
+      numeroPrimeiroContato = escolha.numero;
+      console.log(`[Dispatcher] ${contato?.nome}: primeiro contato pelo Numero ${numeroPrimeiroContato} (modo ${modoNumero})`);
     }
 
     // ---------- ABERTURA EM DOIS PASSOS ----------
@@ -367,7 +449,7 @@ serve(async (req: Request) => {
       const texto = montarAbertura(cfg, tipo, contato?.nome || "", contato?.curso);
       await sleep(getRandomAntiBlockDelay());
       await sleep(Math.floor(Math.random() * 2000) + 2000);
-      const r = await enviarMensagem(telefone, texto, sb);
+      const r = await enviarMensagem(telefone, texto, sb, numeroPrimeiroContato);
 
       if (!r.ok) {
         await sb.from("fila_envios").update({ status: "cancelado" }).in("id", ids);
@@ -377,6 +459,7 @@ serve(async (req: Request) => {
       }
 
       await zerarFalhas(sb, cfg);
+      if (r.numero) await registrarNumeroDoContato(sb, contatoId, telefone, r.numero);
       const agora = new Date().toISOString();
       // O resto da campanha fica guardado ate o formando responder
       await sb.from("fila_envios").update({ status: "aguardando_resposta" }).in("id", ids);
@@ -415,7 +498,8 @@ serve(async (req: Request) => {
         texto += `\n\n${cfg.texto_sair}`;
       }
 
-      const r = await enviarMensagem(job.telefone, texto, sb);
+      // Primeiro bloco do primeiro contato sai pelo numero escolhido; o resto segue o numero do contato
+      const r = await enviarMensagem(job.telefone, texto, sb, enviados === 0 ? numeroPrimeiroContato : undefined);
       if (!r.ok) {
         await sb.from("fila_envios").update({ status: "erro" }).eq("id", job.id);
         await sb.from("fila_envios").update({ status: "cancelado" }).eq("contato_id", job.contato_id).eq("status", "processando");
@@ -426,6 +510,9 @@ serve(async (req: Request) => {
       }
 
       await zerarFalhas(sb, cfg);
+      if (enviados === 0 && numeroPrimeiroContato && r.numero) {
+        await registrarNumeroDoContato(sb, job.contato_id, job.telefone, r.numero);
+      }
       enviados++;
       await sb.from("fila_envios").update({ status: "enviado" }).eq("id", job.id);
       if (!contactId) contactId = await obterContactId(sb, job.telefone, contato?.nome);

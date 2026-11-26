@@ -29,12 +29,14 @@ interface EnvioConfig {
   pausado: boolean;
   pausado_motivo: string | null;
   pausado_em: string | null;
+  aquecimento_inicio_n2?: string | null;
 }
 
 const DIAS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 
-function limiteDeHoje(cfg: EnvioConfig): { limite: number; semana: number } {
-  const inicio = new Date(`${cfg.aquecimento_inicio}T00:00:00Z`).getTime();
+// Cada numero de WhatsApp tem o seu aquecimento (o Numero 2 comeca quando e ativado)
+function limiteDeHoje(cfg: EnvioConfig, dataInicio: string = cfg.aquecimento_inicio): { limite: number; semana: number } {
+  const inicio = new Date(`${dataInicio}T00:00:00Z`).getTime();
   const semanas = Math.max(0, Math.floor((Date.now() - inicio) / (7 * 86400000)));
   return { limite: Math.min(cfg.limite_maximo, cfg.limite_inicial + semanas * cfg.incremento_semanal), semana: semanas + 1 };
 }
@@ -56,6 +58,7 @@ export function EnvioSeguroPanel({ onToast }: { onToast: (msg: string, tipo: 'su
   const [aberto, setAberto] = useState(false);
   const [salvando, setSalvando] = useState(false);
   const [enviadosHoje, setEnviadosHoje] = useState<number | null>(null);
+  const [enviadosHojeN2, setEnviadosHojeN2] = useState<number | null>(null);
   const [aguardandoResposta, setAguardandoResposta] = useState<number | null>(null);
   const [optouts, setOptouts] = useState<number | null>(null);
 
@@ -78,6 +81,18 @@ export function EnvioSeguroPanel({ onToast }: { onToast: (msg: string, tipo: 'su
       supabase.from('optout').select('telefone', { count: 'exact', head: true }),
     ]);
     setEnviadosHoje(hoje.count ?? 0);
+    // Numero 2 ativado: separa a contagem de hoje por numero (contatos sem numero contam no 1)
+    if (data.aquecimento_inicio_n2) {
+      const inicioDia = inicioDoDiaUTC(data.fuso);
+      const [n1, n2] = await Promise.all([
+        supabase.from('contatos_campanha').select('id', { count: 'exact', head: true }).gte('primeiro_envio_em', inicioDia).or('numero_whatsapp.is.null,numero_whatsapp.eq.1'),
+        supabase.from('contatos_campanha').select('id', { count: 'exact', head: true }).gte('primeiro_envio_em', inicioDia).eq('numero_whatsapp', 2),
+      ]);
+      if (!n1.error && !n2.error) {
+        setEnviadosHoje(n1.count ?? 0);
+        setEnviadosHojeN2(n2.count ?? 0);
+      }
+    }
     setAguardandoResposta(aguardando.count ?? 0);
     setOptouts(saiu.count ?? 0);
   }
@@ -138,6 +153,7 @@ export function EnvioSeguroPanel({ onToast }: { onToast: (msg: string, tipo: 'su
   if (!cfg) return null;
 
   const { limite, semana } = limiteDeHoje(cfg);
+  const n2 = cfg.aquecimento_inicio_n2 ? limiteDeHoje(cfg, cfg.aquecimento_inicio_n2) : null;
   const dias = [...cfg.dias_semana].sort().map((d) => DIAS[d]).join(', ');
 
   const campoNum = (rotulo: string, chave: keyof EnvioConfig, sufixo?: string) => (
@@ -185,7 +201,11 @@ export function EnvioSeguroPanel({ onToast }: { onToast: (msg: string, tipo: 'su
           <div>
             <p className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>Envio seguro</p>
             <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              Hoje: {enviadosHoje ?? '-'} de {limite} primeiros contatos · {dias}, {cfg.hora_inicio}h às {cfg.hora_fim}h · aquecimento semana {semana}
+              {n2 && enviadosHojeN2 !== null ? (
+                <>Hoje: Nº 1 {enviadosHoje ?? '-'} de {limite} (semana {semana}) · Nº 2 {enviadosHojeN2} de {n2.limite} (semana {n2.semana}) · {dias}, {cfg.hora_inicio}h às {cfg.hora_fim}h</>
+              ) : (
+                <>Hoje: {enviadosHoje ?? '-'} de {limite} primeiros contatos · {dias}, {cfg.hora_inicio}h às {cfg.hora_fim}h · aquecimento semana {semana}</>
+              )}
               {cfg.abertura_ativa && aguardandoResposta !== null && <> · {aguardandoResposta} aguardando resposta da abertura</>}
               {optouts !== null && <> · {optouts} pediram para sair</>}
             </p>

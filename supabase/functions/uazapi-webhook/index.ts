@@ -1,6 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { GoogleGenerativeAI } from 'https://esm.sh/@google/generative-ai';
+import { credenciaisDoTelefone, credenciaisDoNumero, fixarNumeroDoTelefone, numeroDaUrl, type NumeroWhatsApp } from '../_shared/whatsapp-numeros.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -357,9 +358,11 @@ O marcador ###AGENDAMENTO_CONFIRMADO###...###FIM### e OBRIGATORIO e deve vir sem
  * Envia mensagem via Uazapi
  */
 async function enviarMensagemUazapi(telefone: string, texto: string): Promise<void> {
-  const uazapiUrl = Deno.env.get('UAZAPI_BASE_URL')?.trim();
-  const uazapiToken = Deno.env.get('UAZAPI_TOKEN')?.trim();
-  console.log('[Uazapi] Config - URL:', uazapiUrl, '| Token presente:', !!uazapiToken);
+  // Responde sempre pelo numero (1 ou 2) em que o contato esta conversando
+  const cred = await credenciaisDoTelefone(telefone);
+  const uazapiUrl = cred?.url;
+  const uazapiToken = cred?.token;
+  console.log('[Uazapi] Config - URL:', uazapiUrl, '| Numero:', cred?.numero, '| Token presente:', !!uazapiToken);
   if (!uazapiUrl || !uazapiToken || !texto) {
     console.error('[Uazapi] Configuracao ausente - abortando envio');
     return;
@@ -397,8 +400,9 @@ async function enviarMidiaUazapi(
   legenda?: string,
   docName?: string
 ): Promise<boolean> {
-  const uazapiUrl = Deno.env.get('UAZAPI_BASE_URL')?.trim();
-  const uazapiToken = Deno.env.get('UAZAPI_TOKEN')?.trim();
+  const cred = await credenciaisDoTelefone(telefone);
+  const uazapiUrl = cred?.url;
+  const uazapiToken = cred?.token;
   if (!uazapiUrl || !uazapiToken || !file) {
     console.error('[Uazapi] Configuracao ausente ou arquivo vazio - abortando envio de midia');
     return false;
@@ -436,9 +440,11 @@ async function enviarMidiaUazapi(
  * URL publica hospedada pela Uazapi (valida por ~2 dias). Usa `return_link`
  * (padrao true), sem pedir base64 pra nao pesar o payload.
  */
-async function baixarMidiaUazapi(messageId: string): Promise<{ fileUrl: string | null; mimetype: string | null }> {
-  const uazapiUrl = Deno.env.get('UAZAPI_BASE_URL')?.trim();
-  const uazapiToken = Deno.env.get('UAZAPI_TOKEN')?.trim();
+async function baixarMidiaUazapi(messageId: string, numero: NumeroWhatsApp = 1): Promise<{ fileUrl: string | null; mimetype: string | null }> {
+  // A midia so pode ser baixada pela instancia (numero) que recebeu a mensagem
+  const cred = await credenciaisDoNumero(numero);
+  const uazapiUrl = cred?.url;
+  const uazapiToken = cred?.token;
   if (!uazapiUrl || !uazapiToken || !messageId) {
     console.error('[Uazapi] Configuracao ausente ou messageId vazio - abortando download de midia');
     return { fileUrl: null, mimetype: null };
@@ -1483,6 +1489,9 @@ async function processarWebhook(req: Request): Promise<Response> {
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
     );
 
+    // Qual numero recebeu: webhook do Numero 2 termina com ?numero=2 (sem parametro = Numero 1)
+    const numeroRecebido = numeroDaUrl(req.url);
+
     const event = (body as any).event || '';
     const msg = (body as any).message || body.message;
     const data = (body as any).data || body.data;
@@ -1550,7 +1559,7 @@ async function processarWebhook(req: Request): Promise<Response> {
     let mediaUrlRecebida: string | null = null;
     let mimeMidiaRecebida: string | null = null;
     if (ehMidia && rawMessageId) {
-      const download = await baixarMidiaUazapi(rawMessageId);
+      const download = await baixarMidiaUazapi(rawMessageId, numeroRecebido);
       mediaUrlRecebida = download.fileUrl;
       mimeMidiaRecebida = download.mimetype;
       console.log(`[Webhook] Midia (${tipoMensagem}) baixada: ${mediaUrlRecebida || 'FALHOU'}`);
@@ -1570,6 +1579,9 @@ async function processarWebhook(req: Request): Promise<Response> {
     let textoRecebido = legendaOuTexto || placeholdersPorTipoMidia[tipoMensagem] || '[Midia recebida]';
 
     const telefoneNormalizado = normalizePhone(telefoneCliente);
+
+    // O formando escreveu para este numero: a conversa continua por ele
+    await fixarNumeroDoTelefone(telefoneNormalizado, numeroRecebido);
 
     console.log(`[Webhook] Mensagem de ${telefoneCliente}: "${textoRecebido}"`);
     console.log(`[Webhook] message_id extraido: "${rawMessageId}" | tel_normalizado: ${telefoneNormalizado}`);

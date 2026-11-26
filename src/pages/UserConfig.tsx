@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { mockSalespeople } from '../data/mockData';
 import { saveSettingsToStorage, fetchSettingsFromSupabase } from '../lib/uazapi';
+import { Numero2Panel } from '../components/Numero2Panel';
 import { useToast } from '../hooks/useToast';
 import { supabase } from '../lib/supabase';
 
@@ -499,6 +500,9 @@ export function UserConfig() {
             )}
           </div>
 
+          {/* Segundo numero de WhatsApp */}
+          <Numero2Panel />
+
           {/* Webhook Settings */}
           <div
             className="p-6 rounded-xl border"
@@ -533,7 +537,7 @@ export function UserConfig() {
                 }}
               >
                 <p className="text-sm font-medium mb-2" style={{ color: 'var(--text-primary)' }}>
-                  URL do Webhook
+                  URL do Webhook - Numero 1 (o do Numero 2 esta no card acima)
                 </p>
                 <code
                   className="text-xs break-all block p-2 rounded"

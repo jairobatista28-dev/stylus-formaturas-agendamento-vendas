@@ -1,5 +1,6 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { credenciaisDoTelefone } from '../_shared/whatsapp-numeros.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -12,8 +13,10 @@ const corsHeaders = {
  * campanha-processor e uazapi-webhook).
  */
 async function enviarMensagemUazapi(telefone: string, texto: string): Promise<{ ok: boolean; erro?: string }> {
-  const uazapiUrl = Deno.env.get('UAZAPI_BASE_URL');
-  const uazapiToken = Deno.env.get('UAZAPI_TOKEN');
+  // Envia pelo numero (1 ou 2) em que o contato esta conversando
+  const cred = await credenciaisDoTelefone(telefone);
+  const uazapiUrl = cred?.url;
+  const uazapiToken = cred?.token;
 
   if (!uazapiUrl || !uazapiToken) {
     return { ok: false, erro: 'UAZAPI_BASE_URL ou UAZAPI_TOKEN nao configurados' };
