@@ -149,16 +149,24 @@ export function Appointments() {
   useEffect(() => {
     fetchAppointments();
 
+    // Tempo real: aplica so o agendamento que mudou (antes, cada alteracao baixava a
+    // lista INTEIRA de agendamentos de novo, o que consumia muita cota do Supabase)
     const channel = supabase
       .channel('appointments-realtime')
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'appointments' }, () => {
-        fetchAppointments();
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'appointments' }, (payload) => {
+        const novo = payload.new as DBAppointment;
+        if (!novo?.id) return;
+        setAppointments((prev) => (prev.some((a) => a.id === novo.id) ? prev : [novo, ...prev]));
       })
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'appointments' }, () => {
-        fetchAppointments();
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'appointments' }, (payload) => {
+        const atualizado = payload.new as DBAppointment;
+        if (!atualizado?.id) return;
+        setAppointments((prev) => prev.map((a) => (a.id === atualizado.id ? { ...a, ...atualizado } : a)));
       })
-      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'appointments' }, () => {
-        fetchAppointments();
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'appointments' }, (payload) => {
+        const id = (payload.old as { id?: string })?.id;
+        if (!id) return;
+        setAppointments((prev) => prev.filter((a) => a.id !== id));
       })
       .subscribe();
 

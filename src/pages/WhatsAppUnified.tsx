@@ -61,6 +61,20 @@ const FORMAS_PAGAMENTO = ['Pix', 'Dinheiro', 'Cartão 2x', 'Cartão AC 2x', 'DCC
 /** Divide uma lista em blocos (evita URL gigante e o limite de 1000 linhas do Supabase) */
 const LOTE_LISTA = 120;
 
+// ECONOMIA DE COTA DO SUPABASE
+// Antes, com a tela aberta, a cada 60s a lista INTEIRA (contatos + ultima mensagem de
+// cada um + agendamentos + campanhas + todas as vendas) era baixada de novo. Agora:
+//  - o tempo real continua sendo a fonte principal (mensagem chega na hora)
+//  - a conferencia de garantia busca SO as mensagens novas desde a ultima vista
+//  - a lista completa so e recarregada a cada 15 min (ou ao voltar depois de 10 min fora)
+//  - marcacoes AG / VD / campanha: recarregadas a cada 10 min (ou na hora, quando forcado)
+const VERIFICACAO_COM_TEMPO_REAL_MS = 2 * 60000;
+const VERIFICACAO_SEM_TEMPO_REAL_MS = 20000;
+const RECARGA_COMPLETA_MS = 15 * 60000;
+const VOLTA_DA_ABA_RECARGA_MS = 10 * 60000;
+const DADOS_LATERAIS_MS = 10 * 60000;
+const COLUNAS_MSG = 'id, contact_id, direction, content, sent_by, delivered, read, created_at, status, message_type, media_url, seq';
+
 function emBlocos<T>(lista: T[], tamanho = 150): T[][] {
   const blocos: T[][] = [];
   for (let i = 0; i < lista.length; i += tamanho) blocos.push(lista.slice(i, i + tamanho));
@@ -155,6 +169,10 @@ const lastMessageIdRef = useRef<string | null>(null);
   const contactsEmAndamentoRef = useRef(false);
   const contactsPendenteRef = useRef<{ forcar: boolean } | null>(null);
   const messagesReqRef = useRef(0);
+  // Data (do servidor) da mensagem mais nova ja vista: a conferencia busca so o que veio depois
+  const ultimaMsgVistaRef = useRef<string | null>(null);
+  const ultimaRecargaCompletaRef = useRef(0);
+  const verificandoRef = useRef(false);
   const { toasts, showToast, removeToast } = useToast();
 
   // Abre direto a conversa quando vem de outra tela (ex: Painel de Alertas): #/whatsapp?tel=5592...
@@ -192,7 +210,8 @@ const lastMessageIdRef = useRef<string | null>(null);
       }
     };
     carregar();
-    const intervalo = setInterval(carregar, 60000);
+    // A lista de telefones do Numero 2 muda pouco: confere a cada 10 min (antes a cada 1 min)
+    const intervalo = setInterval(() => !document.hidden && carregar(), 10 * 60000);
     return () => {
       ativo = false;
       clearInterval(intervalo);
@@ -297,6 +316,7 @@ const lastMessageIdRef = useRef<string | null>(null);
           };
 
           console.log('[WhatsApp Realtime] Mensagem processada:', newMsg.id, 'contact_id:', newMsg.contact_id, 'direction:', newMsg.direction);
+          if (!ultimaMsgVistaRef.current || newMsg.created_at > ultimaMsgVistaRef.current) ultimaMsgVistaRef.current = newMsg.created_at;
 
                 const currentSelectedContact = selectedContactRef.current;
 
@@ -401,29 +421,30 @@ const lastMessageIdRef = useRef<string | null>(null);
         }
       });
 
-    // Tempo real e a fonte principal. Verificacao de garantia: a cada 60s com o
-    // tempo real conectado, ou a cada 10s se ele cair (antes era sempre a cada
-    // 5s, o que pesava a tela e consumia cota do Supabase). Aba escondida nao consulta.
+    // Tempo real e a fonte principal. Conferencia de garantia LEVE (so mensagens novas):
+    // a cada 2 min com o tempo real conectado, ou a cada 20s se ele cair. Lista completa
+    // so a cada 15 min. Aba escondida nao consulta nada.
     let ultimaVerificacao = Date.now();
+    let escondidaDesde = 0;
     const pollInterval = setInterval(() => {
       if (document.hidden) return;
-      const intervalo = realtimeConnectedRef.current ? 60000 : 10000;
+      const intervalo = realtimeConnectedRef.current ? VERIFICACAO_COM_TEMPO_REAL_MS : VERIFICACAO_SEM_TEMPO_REAL_MS;
       if (Date.now() - ultimaVerificacao < intervalo) return;
       ultimaVerificacao = Date.now();
-      fetchContacts(true);
-      const currentSelected = selectedContactRef.current;
-      if (currentSelected) {
-        fetchMessages(currentSelected.id, true);
-      }
+      if (Date.now() - ultimaRecargaCompletaRef.current >= RECARGA_COMPLETA_MS) fetchContacts(true);
+      else verificarNovidades();
     }, 5000);
 
-    // Ao voltar para a aba, atualiza na hora
+    // Ao voltar para a aba: conferencia leve; recarga completa so se ficou 10+ min fora
     const aoVoltarParaAba = () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        escondidaDesde = Date.now();
+        return;
+      }
       ultimaVerificacao = Date.now();
-      fetchContacts(true);
-      const currentSelected = selectedContactRef.current;
-      if (currentSelected) fetchMessages(currentSelected.id, true);
+      const ficouFora = escondidaDesde ? Date.now() - escondidaDesde : 0;
+      if (ficouFora >= VOLTA_DA_ABA_RECARGA_MS) fetchContacts(true);
+      else verificarNovidades();
     };
     document.addEventListener('visibilitychange', aoVoltarParaAba);
 
@@ -545,7 +566,7 @@ const fetchContactsInterno = async (silent = false, forcarLaterais = false) => {
 
       const cache = dadosLateraisRef.current;
       const precisaRecarregar =
-        !silent || forcarLaterais || !cache || cache.ids !== contactIds.length || Date.now() - cache.em > 20000;
+        !silent || forcarLaterais || !cache || cache.ids !== contactIds.length || Date.now() - cache.em > DADOS_LATERAIS_MS;
 
       let lastAptByContact = cache?.agendamentos || new Map<string, { date: string; shift: string; status: string }>();
       let campanhaByPhone = cache?.campanhas || new Map<string, CampanhaInfo>();
@@ -553,6 +574,10 @@ const fetchContactsInterno = async (silent = false, forcarLaterais = false) => {
 
       const lastMsgPrimeiro = new Map<string, Message>();
       (lastMessages || []).forEach((m: Message) => lastMsgPrimeiro.set(m.contact_id, m));
+      ultimaRecargaCompletaRef.current = Date.now();
+      (lastMessages || []).forEach((m: Message) => {
+        if (m.created_at && (!ultimaMsgVistaRef.current || m.created_at > ultimaMsgVistaRef.current)) ultimaMsgVistaRef.current = m.created_at;
+      });
       if (!cache && !silent) {
         setContacts(
           sortContactsByLastMessage(
@@ -714,6 +739,71 @@ const fetchContactsInterno = async (silent = false, forcarLaterais = false) => {
   }
   if (!silent) setIsInitialLoading(false);
 };
+
+  /**
+   * Conferencia leve: busca SO as mensagens criadas depois da ultima vista (com 2 min de
+   * folga) e atualiza a lista e a conversa aberta. Contato desconhecido -> recarga completa.
+   */
+  const verificarNovidades = async () => {
+    if (verificandoRef.current) return;
+    const desde = ultimaMsgVistaRef.current;
+    if (!desde) {
+      fetchContacts(true);
+      return;
+    }
+    verificandoRef.current = true;
+    try {
+      const inicio = new Date(new Date(desde).getTime() - 2 * 60000).toISOString();
+      const { data, error } = await supabase
+        .from('messages')
+        .select(COLUNAS_MSG)
+        .gt('created_at', inicio)
+        .order('created_at', { ascending: true })
+        .limit(500);
+      if (error || !data) return;
+      const novas = data as Message[];
+      if (!novas.length) return;
+      if (novas.length >= 500) {
+        // Muita coisa nova (ex: ficou muito tempo sem conexao): recarrega tudo
+        fetchContacts(true);
+        return;
+      }
+      novas.forEach((m) => {
+        if (m.created_at && (!ultimaMsgVistaRef.current || m.created_at > ultimaMsgVistaRef.current)) ultimaMsgVistaRef.current = m.created_at;
+      });
+
+      const ultimaPorContato = new Map<string, Message>();
+      novas.forEach((m) => ultimaPorContato.set(m.contact_id, m));
+      let contatoDesconhecido = false;
+      setContacts((prev) => {
+        const ids = new Set(prev.map((c) => c.id));
+        ultimaPorContato.forEach((_, cid) => {
+          if (!ids.has(cid)) contatoDesconhecido = true;
+        });
+        let mudou = false;
+        const atualizados = prev.map((c) => {
+          const m = ultimaPorContato.get(c.id);
+          if (!m || (c.lastMessage && tempoMsg(c.lastMessage) >= tempoMsg(m))) return c;
+          mudou = true;
+          return { ...c, lastMessage: m };
+        });
+        return mudou ? sortContactsByLastMessage(atualizados) : prev;
+      });
+      if (contatoDesconhecido) setTimeout(() => fetchContacts(true), 0);
+
+      const aberta = selectedContactRef.current?.id;
+      const daAberta = aberta ? novas.filter((m) => m.contact_id === aberta) : [];
+      if (daAberta.length) {
+        setMessages((prev) => {
+          const ids = new Set(prev.map((m) => m.id));
+          const extras = daAberta.filter((m) => !ids.has(m.id));
+          return extras.length ? [...prev, ...extras] : prev;
+        });
+      }
+    } finally {
+      verificandoRef.current = false;
+    }
+  };
 
   const fetchMessages = async (contactId: string, silent = false) => {
     const req = ++messagesReqRef.current;
