@@ -6,6 +6,15 @@ interface FotosConfig {
   fotos_ativas: boolean;
   fotos_visualizacao_unica: boolean;
   fotos_frase: string;
+  fotos_limpar_dias_envio: number;
+  fotos_limpar_dias_inicio: number;
+}
+
+interface ResumoLimpeza {
+  em: string;
+  removidos: number;
+  mantidos: number;
+  formandos_expirados: number;
 }
 
 const MOTIVOS_FOTO: Record<string, string> = {
@@ -21,11 +30,13 @@ const MOTIVOS_FOTO: Record<string, string> = {
   envio_falhou: 'Falha ao enviar pelo WhatsApp',
   contato_nao_encontrado: 'Contato não encontrado',
   fotos_desativadas: 'Envio de fotos desativado',
+  fotos_expiradas: 'As fotos desse formando já foram apagadas pela limpeza automática (prazo vencido)',
 };
 
 /**
- * Codigo que roda no Console do Meus Albuns (ja logado): le as fotos dos formandos
- * das campanhas de venda e grava no Supabase. So precisa rodar quando entram turmas novas.
+ * Codigo que roda no Console do Meus Albuns (ja logado): le as fotos SO dos formandos
+ * que estao nas campanhas de venda (e ainda precisam de foto) e grava no Supabase.
+ * Os demais alunos da turma nao sao lidos nem guardados.
  */
 function montarCodigoSincronizacao(urlFuncao: string): string {
   return `(async () => {
@@ -46,9 +57,14 @@ try {
   if (!nec.success) { msg('Erro: ' + (nec.motivo || 'falha') + '. Confira os secrets no Supabase.'); return; }
   msg('Lendo a lista de alunos...');
   const lista = await fetch('/api/Alunos/ListIncremental?alunoTurmaID=0', { headers: { Authtoken: token, Authtype: 'Token' } }).then((r) => r.json());
-  const ja = new Set(nec.sincronizados);
-  const alvo = lista.filter((a) => nec.pits.includes(String(a.PIT)) && !ja.has(a.AlunoTurmaID_Cript));
-  if (!alvo.length) { msg('Tudo em dia! Nenhum formando novo para sincronizar.'); setTimeout(() => box.remove(), 6000); return; }
+  const daTurma = lista.filter((a) => nec.pits.includes(String(a.PIT)));
+  if (!daTurma.length) { msg('Tudo em dia! Nenhum formando de campanha precisa de fotos agora.'); setTimeout(() => box.remove(), 6000); return; }
+  msg('Conferindo quais formandos estão nas campanhas...');
+  const alv = await post({ acao: 'alvos_sincronizacao', candidatos: daTurma.map((a) => ({ c: a.AlunoTurmaID_Cript, n: a.NomeAluno, p: String(a.PIT) })) });
+  if (!alv.success) { msg('Erro: ' + (alv.motivo || alv.error || 'falha') + '.'); return; }
+  const quer = new Set(alv.crips);
+  const alvo = daTurma.filter((a) => quer.has(a.AlunoTurmaID_Cript));
+  if (!alvo.length) { msg('Tudo em dia! ' + alv.encontrados + ' formandos das campanhas já estão sincronizados.'); setTimeout(() => box.remove(), 6000); return; }
   const lerFotos = (html) => {
     const ini = html.search(/var\\s+oPhotos\\s*=\\s*\\[/); if (ini < 0) return null;
     const abre = html.indexOf('[', ini); let n = 0, str = false, esc = false, fim = -1;
@@ -103,11 +119,24 @@ export function FotosPanel({ onToast }: { onToast: (msg: string, tipo: 'success'
   const [salvando, setSalvando] = useState(false);
   const [testando, setTestando] = useState(false);
   const [resultadoTeste, setResultadoTeste] = useState<{ ok: boolean; total: number; log: string[] } | null>(null);
-  const [statusSync, setStatusSync] = useState<{ total: number; ultima: string | null } | null>(null);
+  const [statusSync, setStatusSync] = useState<{ total: number; ultima: string | null; limpeza: ResumoLimpeza | null } | null>(null);
+  const [limpando, setLimpando] = useState(false);
 
   async function carregarStatusSync() {
     const { data } = await supabase.functions.invoke('fotos-formando', { body: { acao: 'status_sync' } });
-    if (data?.success) setStatusSync({ total: data.total, ultima: data.ultima });
+    if (data?.success) setStatusSync({ total: data.total, ultima: data.ultima, limpeza: data.limpeza || null });
+  }
+
+  async function limparAgora() {
+    setLimpando(true);
+    const { data, error } = await supabase.functions.invoke('fotos-formando', { body: { acao: 'limpar' } });
+    setLimpando(false);
+    if (error || !data?.success) {
+      onToast('Erro na limpeza: ' + (data?.error || error?.message || 'falha'), 'error');
+      return;
+    }
+    onToast(`Limpeza feita: ${data.removidos} removidos · ${data.mantidos} mantidos (formandos em negociação)`, 'success');
+    carregarStatusSync();
   }
 
   async function copiarCodigo() {
@@ -119,7 +148,7 @@ export function FotosPanel({ onToast }: { onToast: (msg: string, tipo: 'success'
   useEffect(() => {
     supabase
       .from('resgate_config')
-      .select('fotos_ativas, fotos_visualizacao_unica, fotos_frase')
+      .select('fotos_ativas, fotos_visualizacao_unica, fotos_frase, fotos_limpar_dias_envio, fotos_limpar_dias_inicio')
       .eq('id', 1)
       .maybeSingle()
       .then(({ data }) => data && setCfg(data as FotosConfig));
@@ -132,7 +161,13 @@ export function FotosPanel({ onToast }: { onToast: (msg: string, tipo: 'success'
     setSalvando(true);
     const { error } = await supabase
       .from('resgate_config')
-      .update({ fotos_ativas: novo.fotos_ativas, fotos_visualizacao_unica: novo.fotos_visualizacao_unica, fotos_frase: novo.fotos_frase })
+      .update({
+        fotos_ativas: novo.fotos_ativas,
+        fotos_visualizacao_unica: novo.fotos_visualizacao_unica,
+        fotos_frase: novo.fotos_frase,
+        fotos_limpar_dias_envio: Math.max(1, Number(novo.fotos_limpar_dias_envio) || 10),
+        fotos_limpar_dias_inicio: Math.max(1, Number(novo.fotos_limpar_dias_inicio) || 5),
+      })
       .eq('id', 1);
     setSalvando(false);
     if (error) {
@@ -185,6 +220,11 @@ export function FotosPanel({ onToast }: { onToast: (msg: string, tipo: 'success'
                 <RefreshCw size={12} />
               </button>
             </p>
+            {statusSync?.limpeza && (
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                Última limpeza {new Date(statusSync.limpeza.em).toLocaleString('pt-BR')} · {statusSync.limpeza.removidos} removidos
+              </p>
+            )}
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -236,12 +276,46 @@ export function FotosPanel({ onToast }: { onToast: (msg: string, tipo: 'success'
             />
             Enviar em visualização única
           </label>
+          <div className="text-xs p-3 rounded-lg space-y-2" style={{ backgroundColor: 'var(--bg-surface-raised)', color: 'var(--text-secondary)' }}>
+            <p style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Limpeza automática das fotos guardadas (todo dia, 01:20)</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <span>Apagar as fotos do formando</span>
+              <input
+                type="number"
+                min={1}
+                value={cfg.fotos_limpar_dias_envio}
+                onChange={(e) => setCfg({ ...cfg, fotos_limpar_dias_envio: Number(e.target.value) })}
+                className="input-dark"
+                style={{ width: 64, padding: '4px 6px' }}
+              />
+              <span>dias após o envio da foto e</span>
+              <input
+                type="number"
+                min={1}
+                value={cfg.fotos_limpar_dias_inicio}
+                onChange={(e) => setCfg({ ...cfg, fotos_limpar_dias_inicio: Number(e.target.value) })}
+                className="input-dark"
+                style={{ width: 64, padding: '4px 6px' }}
+              />
+              <span>dias após o início da campanha (as duas condições).</span>
+            </div>
+            <p>
+              Também são apagadas na hora as fotos de quem comprou, não tem interesse, está em campanha concluída ou não está em
+              nenhuma campanha. Depois de apagadas, a IA não envia mais foto para esse formando (nem alerta).
+            </p>
+            <button onClick={limparAgora} disabled={limpando} className="btn-secondary" style={{ padding: '4px 10px', fontSize: '12px' }}>
+              {limpando ? 'Limpando...' : 'Limpar agora'}
+            </button>
+          </div>
           <div className="text-xs p-3 rounded-lg space-y-1" style={{ backgroundColor: 'var(--bg-surface-raised)', color: 'var(--text-secondary)' }}>
             <p style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Como sincronizar as fotos (quando entrar turma nova)</p>
             <p>1. Clique em <b>Copiar código de sincronização</b> (botão acima).</p>
             <p>2. Abra o Meus Álbuns de Formatura já logado, aperte <b>F12</b> e vá na aba <b>Console</b>.</p>
             <p>3. Cole o código (Ctrl+V) e aperte <b>Enter</b>. Um quadro mostra o progresso; ao terminar, pode fechar.</p>
-            <p>Só são lidos os formandos das campanhas de venda que ainda não compraram. Quem já foi sincronizado nos últimos 15 dias é pulado.</p>
+            <p>
+              Só são lidos os formandos que estão nas campanhas de venda ativas e ainda precisam da foto (não compraram, não recusaram e
+              não passaram do prazo da limpeza). O resto da turma não é lido nem guardado. Quem foi sincronizado nas últimas 24h é pulado.
+            </p>
             <button onClick={testar} disabled={testando} className="btn-secondary mt-2" style={{ padding: '4px 10px', fontSize: '12px' }}>
               {testando ? 'Testando...' : 'Testar login automático (diagnóstico)'}
             </button>

@@ -2457,7 +2457,7 @@ Se ele quiser mudar a data, gere ###COMPRA_FUTURA### com a nova data.`;
         });
         const jk = await rk.json().catch(() => ({}));
         if (jk?.success) kitEnviadoAgora = Number(jk.enviadas) || QTD_FOTOS_VENDA_DIRETA;
-        else if (jk?.motivo === 'fotos_desativadas') kitFalhou = true;
+        else if (jk?.motivo === 'fotos_desativadas' || jk?.motivo === 'fotos_expiradas') kitFalhou = true;
         else if (jk?.motivo !== 'foto_ja_enviada') { kitFalhou = true; alertarKit = true; }
         console.log(`[Processor] Kit de fotos ${nomeCompleto}:`, jk?.success ? `${kitEnviadoAgora} enviadas` : jk?.motivo);
       } catch (e) {

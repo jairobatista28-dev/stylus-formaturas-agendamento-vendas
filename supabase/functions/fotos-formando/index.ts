@@ -510,6 +510,170 @@ function tokenDaConta(): string | null {
   return Deno.env.get('MEUSALBUNS_TOKEN')?.trim() || null;
 }
 
+// ============================================================================
+// QUEM PRECISA DE FOTOS / LIMPEZA AUTOMATICA
+// ============================================================================
+
+const DIA = 86400000;
+
+interface ContatoFoto {
+  id: string;
+  nome: string;
+  numero_contrato: string | null;
+  meusalbuns_aluno: string | null;
+  foto_enviada_em: string | null;
+  primeiro_envio_em: string | null;
+  campanha_id: string;
+}
+
+function soDigitos(v: unknown): string {
+  return String(v || '').replace(/\D/g, '');
+}
+
+/**
+ * Formandos que AINDA precisam das fotos guardadas:
+ *  - estao em campanha de venda nao concluida
+ *  - nao compraram e nao recusaram
+ *  - ainda nao passaram do prazo de limpeza
+ * "expirados" = receberam a foto ha X dias (padrao 10) E a campanha comecou para
+ * eles ha Y dias (padrao 5). As fotos deles sao apagadas.
+ */
+async function contatosQuePrecisamDeFotos(sb: any): Promise<{ precisam: ContatoFoto[]; expirados: string[] }> {
+  const { data: cfg } = await sb
+    .from('resgate_config')
+    .select('fotos_limpar_dias_envio, fotos_limpar_dias_inicio')
+    .eq('id', 1)
+    .maybeSingle();
+  const diasEnvio = Number(cfg?.fotos_limpar_dias_envio ?? 10);
+  const diasInicio = Number(cfg?.fotos_limpar_dias_inicio ?? 5);
+
+  const { data: camps, error: erroCamp } = await sb
+    .from('campanhas')
+    .select('id, criado_em')
+    .eq('tipo_atendimento', 'venda_material')
+    .neq('status', 'concluida');
+  if (erroCamp) throw new Error(`campanhas: ${erroCamp.message}`);
+  const inicioCampanha = new Map<string, string>((camps || []).map((c: any) => [c.id, c.criado_em]));
+  const ids = [...inicioCampanha.keys()];
+
+  const precisam: ContatoFoto[] = [];
+  const expirados: string[] = [];
+  const agora = Date.now();
+  for (let inicio = 0; ids.length && inicio < 200000; inicio += 1000) {
+    const { data: ccs, error } = await sb
+      .from('contatos_campanha')
+      .select('id, nome, numero_contrato, meusalbuns_aluno, foto_enviada_em, primeiro_envio_em, campanha_id')
+      .in('campanha_id', ids)
+      .not('status', 'in', '("comprou","sem_interesse")')
+      .is('fotos_limpas_em', null)
+      .order('id', { ascending: true })
+      .range(inicio, inicio + 999);
+    if (error) throw new Error(`contatos_campanha: ${error.message}`);
+    for (const c of (ccs || []) as ContatoFoto[]) {
+      const envio = c.foto_enviada_em ? new Date(c.foto_enviada_em).getTime() : null;
+      const inicioContato = new Date(c.primeiro_envio_em || inicioCampanha.get(c.campanha_id) || agora).getTime();
+      const venceu = envio !== null && agora - envio >= diasEnvio * DIA && agora - inicioContato >= diasInicio * DIA;
+      if (venceu) expirados.push(c.id);
+      else precisam.push(c);
+    }
+    if (!ccs || ccs.length < 1000) break;
+  }
+  return { precisam, expirados };
+}
+
+/**
+ * Liga cada formando a um aluno do Meus Albuns (mesma turma + nome, com a mesma
+ * regra segura de encontrarAluno). Retorna contato_campanha.id -> AlunoTurmaID_Cript.
+ */
+function ligarContatos(contatos: ContatoFoto[], alunos: AlunoMA[]): Map<string, string> {
+  const porTurma = new Map<string, AlunoMA[]>();
+  for (const a of alunos) {
+    const lista = porTurma.get(a.PIT) || [];
+    lista.push(a);
+    porTurma.set(a.PIT, lista);
+  }
+  const existentes = new Set(alunos.map((a) => a.AlunoTurmaID_Cript));
+  const ligacoes = new Map<string, string>();
+  for (const c of contatos) {
+    if (c.meusalbuns_aluno && existentes.has(c.meusalbuns_aluno)) {
+      ligacoes.set(c.id, c.meusalbuns_aluno);
+      continue;
+    }
+    const pit = soDigitos(c.numero_contrato);
+    const daTurma = pit ? porTurma.get(pit) || [] : [];
+    if (!daTurma.length) continue;
+    const { aluno } = encontrarAluno(daTurma, c.nome, c.numero_contrato);
+    if (aluno) ligacoes.set(c.id, aluno.AlunoTurmaID_Cript);
+  }
+  return ligacoes;
+}
+
+/** Grava a ligacao formando <-> aluno (acelera o envio e protege as fotos dele na limpeza) */
+async function salvarLigacoes(sb: any, contatos: ContatoFoto[], ligacoes: Map<string, string>) {
+  const mudar = contatos.filter((c) => ligacoes.has(c.id) && ligacoes.get(c.id) !== c.meusalbuns_aluno);
+  for (let i = 0; i < mudar.length; i += 20) {
+    await Promise.all(
+      mudar.slice(i, i + 20).map((c) =>
+        sb.from('contatos_campanha').update({ meusalbuns_aluno: ligacoes.get(c.id) }).eq('id', c.id)
+      )
+    );
+  }
+  return mudar.length;
+}
+
+/**
+ * Apaga as fotos sincronizadas que nao sao mais necessarias:
+ *  - formandos que ja receberam a foto ha 10+ dias (e campanha iniciada ha 5+ dias)
+ *  - quem comprou / nao tem interesse / campanha concluida / fora das campanhas
+ *  - alunos da turma que nao estao em nenhuma campanha (sincronizacao antiga pegava a turma toda)
+ */
+async function limparFotos(sb: any) {
+  const { precisam, expirados } = await contatosQuePrecisamDeFotos(sb);
+
+  // Lista do que esta guardado (sem a coluna "fotos", que e a pesada)
+  const linhas: Array<{ aluno_cript: string; nome_aluno: string; pit: string }> = [];
+  for (let inicio = 0; inicio < 200000; inicio += 1000) {
+    const { data, error } = await sb
+      .from('meusalbuns_fotos')
+      .select('aluno_cript, nome_aluno, pit')
+      .order('aluno_cript', { ascending: true })
+      .range(inicio, inicio + 999);
+    if (error) throw new Error(`meusalbuns_fotos: ${error.message}`);
+    linhas.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+
+  const alunos: AlunoMA[] = linhas.map((l) => ({
+    NomeAluno: l.nome_aluno,
+    PIT: l.pit,
+    QtdFotos: 0,
+    AlunoTurmaID: 0,
+    AlunoTurmaID_Cript: l.aluno_cript,
+  }));
+  const ligacoes = ligarContatos(precisam, alunos);
+  await salvarLigacoes(sb, precisam, ligacoes);
+
+  const manter = new Set(ligacoes.values());
+  const apagar = linhas.map((l) => l.aluno_cript).filter((c) => !manter.has(c));
+  for (let i = 0; i < apagar.length; i += 200) {
+    const { error } = await sb.from('meusalbuns_fotos').delete().in('aluno_cript', apagar.slice(i, i + 200));
+    if (error) throw new Error(`apagar fotos: ${error.message}`);
+  }
+
+  const agora = new Date().toISOString();
+  for (let i = 0; i < expirados.length; i += 200) {
+    await sb.from('contatos_campanha').update({ fotos_limpas_em: agora }).in('id', expirados.slice(i, i + 200));
+  }
+
+  // Lista completa de alunos do site (~400 kB) - so serve para o teste de login, e recriada quando preciso
+  await sb.from('meusalbuns_cache').delete().eq('chave', 'alunos');
+
+  const resumo = { em: agora, removidos: apagar.length, mantidos: manter.size, formandos_expirados: expirados.length };
+  await sb.from('meusalbuns_cache').upsert({ chave: 'limpeza_fotos', valor: resumo, atualizado_em: agora });
+  console.log('[Fotos] Limpeza:', resumo);
+  return resumo;
+}
+
 /**
  * Prepara a foto usando as fotos SINCRONIZADAS pelo navegador (tabela
  * meusalbuns_fotos). Nao depende do login no site: os enderecos das fotos
@@ -519,20 +683,28 @@ async function prepararFoto(sb: any, contatoCampanhaId: string, excluirHashes: s
   const log: string[] = [];
   const { data: cc } = await sb
     .from('contatos_campanha')
-    .select('id, nome, telefone, numero_contrato, status, foto_enviada_em, foto_enviada_url, meusalbuns_aluno')
+    .select('id, nome, telefone, numero_contrato, status, foto_enviada_em, foto_enviada_url, meusalbuns_aluno, fotos_limpas_em')
     .eq('id', contatoCampanhaId)
     .maybeSingle();
   if (!cc) return { ok: false, motivo: 'contato_nao_encontrado', log };
+  // Fotos ja apagadas pela limpeza automatica (prazo vencido): nao envia e nao alerta
+  if (cc.fotos_limpas_em) return { ok: false, motivo: 'fotos_expiradas', log, cc };
 
-  const pit = String(cc.numero_contrato || '').replace(/\D/g, '');
-  const consulta = sb.from('meusalbuns_fotos').select('aluno_cript, nome_aluno, pit, qtd_fotos, token_foto, fotos, atualizado_em');
-  const { data: linhas } = pit ? await consulta.eq('pit', pit) : await consulta.limit(5000);
-  log.push(`Alunos sincronizados ${pit ? `na turma ${pit}` : '(todas as turmas)'}: ${linhas?.length || 0}`);
-  if (!linhas || !linhas.length) return { ok: false, motivo: 'turma_nao_sincronizada', log, cc };
+  const COLUNAS = 'aluno_cript, nome_aluno, pit, qtd_fotos, token_foto, fotos, atualizado_em';
 
-  // Se ja sabemos qual e o aluno (envio anterior), usa direto
-  let linha: any = cc.meusalbuns_aluno ? linhas.find((l: any) => l.aluno_cript === cc.meusalbuns_aluno) : null;
+  // Se ja sabemos qual e o aluno (sincronizacao/envio anterior), busca so ele
+  let linha: any = null;
+  if (cc.meusalbuns_aluno) {
+    const { data } = await sb.from('meusalbuns_fotos').select(COLUNAS).eq('aluno_cript', cc.meusalbuns_aluno).maybeSingle();
+    linha = data;
+  }
   if (!linha) {
+    // Procura na turma SEM baixar as fotos de todo mundo (antes vinha a coluna "fotos" da turma inteira)
+    const pit = soDigitos(cc.numero_contrato);
+    const consulta = sb.from('meusalbuns_fotos').select('aluno_cript, nome_aluno, pit, qtd_fotos');
+    const { data: linhas } = pit ? await consulta.eq('pit', pit) : await consulta.limit(5000);
+    log.push(`Alunos sincronizados ${pit ? `na turma ${pit}` : '(todas as turmas)'}: ${linhas?.length || 0}`);
+    if (!linhas || !linhas.length) return { ok: false, motivo: 'turma_nao_sincronizada', log, cc };
     const alunos: AlunoMA[] = linhas.map((l: any) => ({
       NomeAluno: l.nome_aluno,
       PIT: l.pit,
@@ -542,7 +714,9 @@ async function prepararFoto(sb: any, contatoCampanhaId: string, excluirHashes: s
     }));
     const achado = encontrarAluno(alunos, cc.nome, cc.numero_contrato);
     if (!achado.aluno) return { ok: false, motivo: achado.motivo, log, cc };
-    linha = linhas.find((l: any) => l.aluno_cript === achado.aluno!.AlunoTurmaID_Cript);
+    const { data } = await sb.from('meusalbuns_fotos').select(COLUNAS).eq('aluno_cript', achado.aluno.AlunoTurmaID_Cript).maybeSingle();
+    linha = data;
+    if (!linha) return { ok: false, motivo: 'fotos_indisponiveis', log, cc };
   }
   const aluno: AlunoMA = {
     NomeAluno: linha.nome_aluno,
@@ -617,6 +791,7 @@ const MOTIVOS_LEGIVEIS: Record<string, string> = {
   nome_ambiguo: 'existem dois alunos com nome parecido na turma; envie a foto manualmente.',
   turma_nao_encontrada: 'o contrato da planilha nao foi encontrado no Meus Albuns.',
   envio_falhou: 'a Uazapi recusou o envio da imagem.',
+  fotos_expiradas: 'as fotos desse formando ja foram apagadas pela limpeza automatica (prazo vencido).',
 };
 
 /** Avisa o Square no WhatsApp quando a foto nao pode ser enviada (com limite de frequencia) */
@@ -695,7 +870,7 @@ serve(async (req) => {
     const acao = body?.acao;
 
     // ---------- Sincronizacao feita pelo navegador logado no Meus Albuns ----------
-    if (acao === 'pits_necessarios' || acao === 'sincronizar') {
+    if (acao === 'pits_necessarios' || acao === 'sincronizar' || acao === 'alvos_sincronizacao') {
       const esperado = tokenDaConta();
       if (!esperado || body.token_conta !== esperado) {
         return json({ success: false, motivo: 'token_invalido' }, 403);
@@ -703,34 +878,37 @@ serve(async (req) => {
     }
 
     if (acao === 'pits_necessarios') {
-      // Turmas (contratos) das campanhas de venda com formandos que ainda nao compraram
-      // So campanhas de venda ATIVAS (rascunho / em andamento / pausada): campanha concluida
-      // nao precisa mais de fotos, o que deixa a sincronizacao bem mais leve.
-      const { data: campsAtivas } = await sb
-        .from('campanhas')
-        .select('id')
-        .eq('tipo_atendimento', 'venda_material')
-        .neq('status', 'concluida');
-      const idsCamp = (campsAtivas || []).map((c: any) => c.id);
-      const pitsSet = new Set<string>();
-      for (let inicio = 0; idsCamp.length && inicio < 50000; inicio += 1000) {
-        const { data: ccs } = await sb
-          .from('contatos_campanha')
-          .select('numero_contrato')
-          .in('campanha_id', idsCamp)
-          .not('status', 'in', '("comprou","sem_interesse")')
-          .range(inicio, inicio + 999);
-        (ccs || []).forEach((c: any) => {
-          const pit = String(c.numero_contrato || '').replace(/\D/g, '');
-          if (pit) pitsSet.add(pit);
-        });
-        if (!ccs || ccs.length < 1000) break;
-      }
-      const pits = [...pitsSet];
+      // Turmas (contratos) dos formandos que AINDA precisam de fotos (campanha de venda ativa,
+      // nao comprou, nao recusou, prazo de limpeza nao vencido)
+      const { precisam } = await contatosQuePrecisamDeFotos(sb);
+      const pits = [...new Set(precisam.map((c) => soDigitos(c.numero_contrato)).filter(Boolean))];
       // Tokens das fotos vencem: re-sincroniza quem foi atualizado ha mais de 1 dia
-      const limite = new Date(Date.now() - (body.forcar ? 0 : 1) * 86400000).toISOString();
+      const limite = new Date(Date.now() - (body.forcar ? 0 : 1) * DIA).toISOString();
       const { data: recentes } = await sb.from('meusalbuns_fotos').select('aluno_cript').gte('atualizado_em', limite);
       return json({ success: true, pits, sincronizados: (recentes || []).map((r: any) => r.aluno_cript) });
+    }
+
+    // O navegador manda a lista LEVE de alunos das turmas (sem fotos) e o servidor devolve
+    // so os alunos que estao nas campanhas - o resto da turma nao e mais lido nem guardado.
+    if (acao === 'alvos_sincronizacao') {
+      const candidatos: AlunoMA[] = (Array.isArray(body.candidatos) ? body.candidatos : [])
+        .slice(0, 30000)
+        .filter((a: any) => a?.c && a?.p)
+        .map((a: any) => ({ NomeAluno: String(a.n || ''), PIT: soDigitos(a.p), QtdFotos: 0, AlunoTurmaID: 0, AlunoTurmaID_Cript: String(a.c) }));
+      const { precisam } = await contatosQuePrecisamDeFotos(sb);
+      const ligacoes = ligarContatos(precisam, candidatos);
+      await salvarLigacoes(sb, precisam, ligacoes);
+      const alvos = [...new Set(ligacoes.values())];
+      const limite = new Date(Date.now() - (body.forcar ? 0 : 1) * DIA).toISOString();
+      const { data: recentes } = await sb.from('meusalbuns_fotos').select('aluno_cript').gte('atualizado_em', limite);
+      const emDia = new Set((recentes || []).map((r: any) => r.aluno_cript));
+      return json({
+        success: true,
+        crips: alvos.filter((c) => !emDia.has(c)),
+        formandos: precisam.length,
+        encontrados: alvos.length,
+        em_dia: alvos.filter((c) => emDia.has(c)).length,
+      });
     }
 
     if (acao === 'sincronizar') {
@@ -756,7 +934,14 @@ serve(async (req) => {
     if (acao === 'status_sync') {
       const { count } = await sb.from('meusalbuns_fotos').select('aluno_cript', { count: 'exact', head: true });
       const { data: ultima } = await sb.from('meusalbuns_fotos').select('atualizado_em').order('atualizado_em', { ascending: false }).limit(1).maybeSingle();
-      return json({ success: true, total: count || 0, ultima: ultima?.atualizado_em || null });
+      const { data: limpeza } = await sb.from('meusalbuns_cache').select('valor').eq('chave', 'limpeza_fotos').maybeSingle();
+      return json({ success: true, total: count || 0, ultima: ultima?.atualizado_em || null, limpeza: limpeza?.valor || null });
+    }
+
+    // Limpeza automatica (cron diario) ou pelo botao "Limpar agora" do painel
+    if (acao === 'limpar') {
+      const resumo = await limparFotos(sb);
+      return json({ success: true, ...resumo });
     }
 
     // Teste de conexao: login + lista de alunos (nao envia nada)
@@ -796,7 +981,7 @@ serve(async (req) => {
       const r: any = await prepararFoto(sb, body.contato_campanha_id, ja?.foto_enviada_url ? [ja.foto_enviada_url] : []);
       if (!r.ok) {
         console.warn('[Fotos] Nao enviou:', r.motivo, r.log);
-        if (!manual && r.cc) await alertarFalhaFoto(sb, r.cc.nome, r.cc.numero_contrato, r.motivo, undefined, r.cc.telefone);
+        if (!manual && r.cc && r.motivo !== 'fotos_expiradas') await alertarFalhaFoto(sb, r.cc.nome, r.cc.numero_contrato, r.motivo, undefined, r.cc.telefone);
         return json({ success: false, motivo: r.motivo, log: r.log });
       }
 
@@ -860,7 +1045,7 @@ serve(async (req) => {
       if (!r.ok || !r.fotosKit?.length) {
         await liberarTrava();
         console.warn('[Fotos] Kit nao enviado:', r.motivo, r.log);
-        if (!manual && r.cc) await alertarFalhaFoto(sb, r.cc.nome, r.cc.numero_contrato, r.motivo || 'fotos_indisponiveis', undefined, r.cc.telefone);
+        if (!manual && r.cc && r.motivo !== 'fotos_expiradas') await alertarFalhaFoto(sb, r.cc.nome, r.cc.numero_contrato, r.motivo || 'fotos_indisponiveis', undefined, r.cc.telefone);
         return json({ success: false, motivo: r.motivo || 'fotos_indisponiveis', log: r.log });
       }
 
