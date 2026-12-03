@@ -150,6 +150,11 @@ const lastMessageIdRef = useRef<string | null>(null);
     vendas: Map<string, VendaResumo>;
   } | null>(null);
   const selectedContactRef = useRef<ContactWithLastMsg | null>(null);
+  // Anti-oscilacao: so uma busca de contatos por vez (as demais viram 1 pendente)
+  // e so a resposta da busca de mensagens mais recente e aplicada na tela
+  const contactsEmAndamentoRef = useRef(false);
+  const contactsPendenteRef = useRef<{ forcar: boolean } | null>(null);
+  const messagesReqRef = useRef(0);
   const { toasts, showToast, removeToast } = useToast();
 
   // Abre direto a conversa quando vem de outra tela (ex: Painel de Alertas): #/whatsapp?tel=5592...
@@ -210,27 +215,38 @@ const lastMessageIdRef = useRef<string | null>(null);
     };
   }, []);
 
- useEffect(() => {
-    if (selectedContact) {
-      shouldAutoScrollRef.current = true;
-      lastMessageIdRef.current = null;
-      fetchMessages(selectedContact.id);
-      setIsManualMode(selectedContact.assigned_to === 'manual');
-
-      // Clear unread_count when opening conversation
-      if (selectedContact.unread_count && selectedContact.unread_count > 0) {
-        supabase
-          .from('contacts')
-          .update({ unread_count: 0 })
-          .eq('id', selectedContact.id)
-          .then(() => {
-            setContacts((prev) =>
-              prev.map((c) => (c.id === selectedContact.id ? { ...c, unread_count: 0 } : c))
-            );
-          });
-      }
+  // Recarrega as mensagens SO quando troca de conversa (pelo id). Antes dependia do
+  // objeto inteiro: mudar nota/IA/manual recriava o objeto e a conversa "sumia"
+  // (tela de carregando) e voltava.
+  const selectedContactId = selectedContact?.id || null;
+  useEffect(() => {
+    const atual = selectedContactRef.current;
+    if (!selectedContactId || !atual) {
+      setMessages([]);
+      return;
     }
-  }, [selectedContact]);
+    shouldAutoScrollRef.current = true;
+    lastMessageIdRef.current = null;
+    setMessages([]); // nao mostra mensagens da conversa anterior
+    fetchMessages(selectedContactId);
+
+    // Clear unread_count when opening conversation
+    if (atual.unread_count && atual.unread_count > 0) {
+      supabase
+        .from('contacts')
+        .update({ unread_count: 0 })
+        .eq('id', selectedContactId)
+        .then(() => {
+          setContacts((prev) =>
+            prev.map((c) => (c.id === selectedContactId ? { ...c, unread_count: 0 } : c))
+          );
+        });
+    }
+  }, [selectedContactId]);
+
+  useEffect(() => {
+    if (selectedContact) setIsManualMode(selectedContact.assigned_to === 'manual');
+  }, [selectedContactId, selectedContact?.assigned_to]);
 
   // Funcao auxiliar para ordenar contatos por ultima mensagem
   const sortContactsByLastMessage = (contactsList: ContactWithLastMsg[]): ContactWithLastMsg[] => {
@@ -305,8 +321,9 @@ const lastMessageIdRef = useRef<string | null>(null);
             const existingContact = prev.find((c) => c.id === newMsg.contact_id);
             if (!existingContact) {
               console.log('[WhatsApp Realtime] Contato NAO ENCONTRADO para contact_id:', newMsg.contact_id);
-              // Tenta refresh para buscar novo contato
-              fetchContacts(true);
+              // Busca o contato novo FORA do setState (chamar aqui dentro disparava
+              // varias buscas ao mesmo tempo e a lista ficava oscilando)
+              setTimeout(() => fetchContacts(true), 0);
               return prev;
             }
 
@@ -430,7 +447,31 @@ const lastMessageIdRef = useRef<string | null>(null);
   }
 }, [messages]);
 
-const fetchContacts = async (silent = false, forcarLaterais = false) => {
+const tempoMsg = (m?: { created_at?: string } | null) => (m?.created_at ? new Date(m.created_at).getTime() || 0 : 0);
+
+// Uma busca por vez. Se outra for pedida no meio (polling, tempo real, voltar
+// para a aba, envio), ela roda UMA vez depois que a atual terminar. Antes varias
+// rodavam juntas e a resposta mais velha podia chegar por ultimo e sobrescrever a
+// lista com conversas antigas.
+const fetchContacts = async (silent = false, forcarLaterais = false): Promise<void> => {
+  if (contactsEmAndamentoRef.current) {
+    contactsPendenteRef.current = { forcar: (contactsPendenteRef.current?.forcar || false) || forcarLaterais };
+    return;
+  }
+  contactsEmAndamentoRef.current = true;
+  try {
+    await fetchContactsInterno(silent, forcarLaterais);
+  } finally {
+    contactsEmAndamentoRef.current = false;
+    const pendente = contactsPendenteRef.current;
+    if (pendente) {
+      contactsPendenteRef.current = null;
+      fetchContacts(true, pendente.forcar);
+    }
+  }
+};
+
+const fetchContactsInterno = async (silent = false, forcarLaterais = false) => {
   if (!silent) setIsInitialLoading(true);
   try {
     // O Supabase devolve no maximo 1000 linhas por consulta: busca em paginas
@@ -449,6 +490,14 @@ const fetchContacts = async (silent = false, forcarLaterais = false) => {
       if (!pagina || pagina.length < 1000) break;
     }
 
+    // Remove repetidos (contato novo entrando no meio da paginacao empurra a
+    // pagina e o mesmo contato vinha 2x, bagunçando a lista)
+    if (contactsData) {
+      const vistos = new Set<string>();
+      contactsData = contactsData.filter((c) => (vistos.has(c.id) ? false : (vistos.add(c.id), true)));
+    }
+    if (error) console.error('[fetchContacts] Erro ao buscar contatos (lista atual mantida):', error);
+
     if (!error && contactsData) {
       const contactIds = contactsData.map((c) => c.id);
 
@@ -459,15 +508,36 @@ const fetchContacts = async (silent = false, forcarLaterais = false) => {
       // Em lotes de 1000 ids: a funcao tambem respeita o teto de 1000 linhas.
       let lastMessages: any[] = [];
       let lastMessagesError: any = null;
+      // Lotes menores (300) para nao estourar o tempo limite do banco. Se um lote
+      // falhar, os contatos dele ficam marcados e MANTEM a ultima mensagem que ja
+      // estava na tela (antes iam para o fim da lista como "sem mensagem").
       const lotesIds: string[][] = [];
-      for (let i = 0; i < contactIds.length; i += 1000) lotesIds.push(contactIds.slice(i, i + 1000));
+      for (let i = 0; i < contactIds.length; i += 300) lotesIds.push(contactIds.slice(i, i + 300));
+      const idsComFalha = new Set<string>();
       const respostasLotes = await Promise.all(
-        lotesIds.map((lote) => supabase.rpc('get_last_messages', { p_contact_ids: lote }))
+        lotesIds.map(async (lote) => {
+          let resp = await supabase.rpc('get_last_messages', { p_contact_ids: lote });
+          if (resp.error) resp = await supabase.rpc('get_last_messages', { p_contact_ids: lote }); // 1 nova tentativa
+          return { lote, resp };
+        })
       );
-      respostasLotes.forEach(({ data, error: e }: { data: any; error: any }) => {
-        if (e) lastMessagesError = e;
-        lastMessages.push(...((data as any[]) || []));
+      respostasLotes.forEach(({ lote, resp }: { lote: string[]; resp: { data: any; error: any } }) => {
+        if (resp.error) {
+          lastMessagesError = resp.error;
+          lote.forEach((id) => idsComFalha.add(id));
+          return;
+        }
+        lastMessages.push(...((resp.data as any[]) || []));
       });
+      // Garante 1 mensagem por contato (a mais nova), mesmo se a funcao devolver mais
+      {
+        const porContato = new Map<string, any>();
+        lastMessages.forEach((m) => {
+          const atual = porContato.get(m.contact_id);
+          if (!atual || tempoMsg(m) > tempoMsg(atual)) porContato.set(m.contact_id, m);
+        });
+        lastMessages = Array.from(porContato.values());
+      }
 
       if (lastMessagesError) {
         console.error('[WhatsApp] Erro ao buscar ultimas mensagens:', lastMessagesError);
@@ -617,9 +687,27 @@ const fetchContacts = async (silent = false, forcarLaterais = false) => {
         };
       });
 
-      const sorted = sortContactsByLastMessage(contactsWithMsgs);
-      setContacts(sorted);
-      console.log('[fetchContacts] Carregados', sorted.length, 'contatos');
+      // Mescla com o que ja esta na tela: a busca leva alguns segundos e, nesse
+      // meio tempo, o tempo real pode ter trazido uma mensagem mais nova. Sem isso
+      // a resposta "velha" sobrescrevia, a conversa descia na lista e depois voltava.
+      const agora = Date.now();
+      setContacts((prev) => {
+        const prevPorId = new Map(prev.map((c) => [c.id, c]));
+        const mesclados = contactsWithMsgs.map((c) => {
+          const antigo = prevPorId.get(c.id);
+          if (!antigo) return c;
+          const msgTela = antigo.lastMessage;
+          const msgBusca = c.lastMessage;
+          const telaMaisNova = !!msgTela && (!msgBusca || tempoMsg(msgTela) > tempoMsg(msgBusca));
+          // Mantem a da tela se a consulta desse contato falhou, ou se ela chegou
+          // agora pelo tempo real (ultimos 3 min) e a busca ainda nao a viu
+          const manter = telaMaisNova && (idsComFalha.has(c.id) || agora - tempoMsg(msgTela) < 180000);
+          if (!manter) return c;
+          return { ...c, lastMessage: msgTela, unread_count: Math.max(c.unread_count || 0, antigo.unread_count || 0) };
+        });
+        return sortContactsByLastMessage(mesclados);
+      });
+      console.log('[fetchContacts] Carregados', contactsWithMsgs.length, 'contatos', idsComFalha.size ? `(${idsComFalha.size} com falha na ultima msg - mantidos)` : '');
     }
   } catch (err) {
     console.error('[fetchContacts] Erro:', err);
@@ -628,15 +716,37 @@ const fetchContacts = async (silent = false, forcarLaterais = false) => {
 };
 
   const fetchMessages = async (contactId: string, silent = false) => {
+    const req = ++messagesReqRef.current;
     if (!silent) setIsLoadingMessages(true);
+    // Busca as 1000 MAIS RECENTES (antes vinham as 1000 mais antigas: em conversa
+    // longa as atuais nao apareciam)
     const { data, error } = await supabase
       .from('messages')
       .select('*')
       .eq('contact_id', contactId)
-      .order('created_at', { ascending: true })
-      .order('seq', { ascending: true });
-    if (!error && data) setMessages(data as Message[]);
-    if (!silent) setIsLoadingMessages(false);
+      .order('created_at', { ascending: false })
+      .order('seq', { ascending: false })
+      .limit(1000);
+
+    // Resposta atrasada (ja trocou de conversa ou ja saiu busca mais nova): descarta
+    if (req !== messagesReqRef.current || selectedContactRef.current?.id !== contactId) return;
+
+    if (!error && data) {
+      const lista = (data as Message[]).slice().reverse();
+      setMessages((prev) => {
+        // Mantem mensagens que chegaram pelo tempo real depois que a busca saiu
+        const ids = new Set(lista.map((m) => m.id));
+        const ultimoTempo = lista.length ? tempoMsg(lista[lista.length - 1]) : 0;
+        const agora = Date.now();
+        const extras = prev.filter(
+          (m) => m.contact_id === contactId && !ids.has(m.id) && tempoMsg(m) >= ultimoTempo && agora - tempoMsg(m) < 180000
+        );
+        return extras.length ? [...lista, ...extras] : lista;
+      });
+    } else if (error) {
+      console.error('[fetchMessages] Erro (mensagens atuais mantidas):', error);
+    }
+    setIsLoadingMessages(false);
   };
 
   const normalizePhone = (phone: string): string => {
@@ -748,10 +858,8 @@ const fetchContacts = async (silent = false, forcarLaterais = false) => {
 
       if (!error) {
         setMessageInput('');
-        setMessageInput('');
-shouldAutoScrollRef.current = true;
-fetchMessages(selectedContact.id);
-        fetchMessages(selectedContact.id);
+        shouldAutoScrollRef.current = true;
+        fetchMessages(selectedContact.id, true);
         fetchContacts(true);
         showToast('Mensagem enviada', 'success');
       } else {
@@ -807,7 +915,7 @@ fetchMessages(selectedContact.id);
       if (!error) {
         setMessageInput('');
         shouldAutoScrollRef.current = true;
-        fetchMessages(selectedContact.id);
+        fetchMessages(selectedContact.id, true);
         fetchContacts(true);
         showToast('Imagem enviada', 'success');
       } else {
